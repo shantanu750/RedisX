@@ -15,15 +15,17 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 40s
+
   dashboard:
     build: ./frontend
     container_name: redisx-dashboard
     ports:
       - "5173:5173"
-    environment:
-      VITE_PROXY_TARGET: http://redisx:8080
     depends_on:
-      - redisx
+      redisx:
+        condition: service_healthy
     restart: unless-stopped
+
 volumes:
   redisx-data:
