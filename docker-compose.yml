@@ -1,0 +1,29 @@
+services:
+  redisx:
+    build: .
+    container_name: redisx-server
+    ports:
+      - "8080:8080"
+      - "6380:6380"
+    environment:
+      REDISX_DATA_FILE: /app/data/redisx-dump.json
+    volumes:
+      - redisx-data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  dashboard:
+    build: ./frontend
+    container_name: redisx-dashboard
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_PROXY_TARGET: http://redisx:8080
+    depends_on:
+      - redisx
+    restart: unless-stopped
+volumes:
+  redisx-data:

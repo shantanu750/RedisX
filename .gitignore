@@ -1,0 +1,20 @@
+target/
+frontend/node_modules/
+frontend/dist/
+.idea/
+.DS_Store
+*.iml
+
+/data/
+*.corrupt-*
+.env
+
+# Local backup files
+*.backup
+*.scard-backup*
+*.zcard-backup*
+
+# IDE-specific metadata
+.classpath
+.project
+.settings/
