@@ -1,0 +1,13 @@
+services:
+  redisx:
+    container_name: redisx-new-server
+    ports: !override
+      - "127.0.0.1:8081:8080"
+      - "127.0.0.1:6381:6380"
+    env_file:
+      - .env
+
+  dashboard:
+    container_name: redisx-new-dashboard
+    ports: !override
+      - "127.0.0.1:5173:5173"

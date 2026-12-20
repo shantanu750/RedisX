@@ -6,6 +6,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.shantanu.redis.RedisStore;
 import com.shantanu.redis.oracle.OracleAuditService;
+import java.util.function.Consumer;
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.http.HttpStatus;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -108,5 +112,48 @@ class RedisRestExceptionHandlerTest {
                 .content("{\"args\":[\"NOT_A_COMMAND\"]}"))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.response").value("-ERR unknown command\r\n"));
+    }
+
+    @Test
+    void databaseUnavailableReturnsServiceUnavailable() {
+        GlobalExceptionHandler handler = new GlobalExceptionHandler();
+        HttpServletRequest request = mock(HttpServletRequest.class);
+        when(request.getRequestURI()).thenReturn("/api/auth/login");
+
+        var response = handler.handleDatabaseUnavailable(
+            new DataAccessResourceFailureException("private database connection detail"),
+            request
+        );
+
+        org.junit.jupiter.api.Assertions.assertEquals(
+            HttpStatus.SERVICE_UNAVAILABLE, response.getStatusCode()
+        );
+        org.junit.jupiter.api.Assertions.assertEquals(
+            "Database service is temporarily unavailable",
+            response.getBody().message()
+        );
+        org.junit.jupiter.api.Assertions.assertFalse(
+            response.getBody().message().contains("private database connection detail")
+        );
+    }
+
+    @Test
+    void auditFailureDoesNotBreakRedisCommand() throws Exception {
+        OracleAuditService auditService = mock(OracleAuditService.class);
+        doAnswer(invocation -> {
+            Consumer<OracleAuditService> callback = invocation.getArgument(0);
+            callback.accept(auditService);
+            return null;
+        }).when(audit).ifAvailable(any());
+        doThrow(new RuntimeException("simulated Oracle outage"))
+            .when(auditService).record("PING");
+
+        mvc.perform(post("/api/commands")
+                .contentType("application/json")
+                .content("{\"args\":[\"PING\"]}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.response").value(org.hamcrest.Matchers.startsWith("+PONG")));
+
+        verify(auditService).record("PING");
     }
 }

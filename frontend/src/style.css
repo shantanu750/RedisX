@@ -13,7 +13,12 @@ body {
   min-width: 320px;
   background: radial-gradient(ellipse at 8% 0%, #17233a 0, transparent 36%), #090e19;
 }
-main { max-width: 1240px; margin: auto; padding: 46px 28px; }
+main {
+  width: 100%;
+  max-width: none;
+  margin: 0 auto;
+  padding: 32px clamp(16px, 2vw, 36px);
+}
 header { display: flex; justify-content: space-between; align-items: center; gap: 22px; margin-bottom: 28px; }
 .eyebrow, .section-kicker { font: 10px 'DM Mono', monospace; letter-spacing: 1.8px; color: #8293ad; }
 .section-kicker { margin-bottom: 9px; }

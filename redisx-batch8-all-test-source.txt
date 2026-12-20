@@ -1,0 +1,4671 @@
+RedisX test source inventory
+Total Java test files: 22
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/RedisStoreConcurrencyTest.java
+==========================================================================================
+
+package com.shantanu.redis;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.jupiter.api.Test;
+
+class RedisStoreConcurrencyTest {
+
+    @Test
+    void concurrentIncrementsMustNotLoseUpdates() throws Exception {
+        RedisStore store = new RedisStore();
+
+        int workerCount = 12;
+        int incrementsPerWorker = 300;
+        int expectedValue = workerCount * incrementsPerWorker;
+
+        runConcurrently(workerCount, worker -> {
+            for (int i = 0; i < incrementsPerWorker; i++) {
+                store.increment("shared-counter");
+            }
+        });
+
+        assertEquals(Integer.toString(expectedValue), store.get("shared-counter"));
+    }
+
+    @Test
+    void concurrentIndependentKeyWritesMustRemainIsolated() throws Exception {
+        RedisStore store = new RedisStore();
+
+        int workerCount = 12;
+        int writesPerWorker = 100;
+
+        runConcurrently(workerCount, worker -> {
+            String key = "worker-" + worker;
+            for (int i = 0; i < writesPerWorker; i++) {
+                store.set(key, "value-" + i);
+            }
+        });
+
+        assertEquals(workerCount, store.size());
+
+        for (int worker = 0; worker < workerCount; worker++) {
+            assertEquals(
+                "value-" + (writesPerWorker - 1),
+                store.get("worker-" + worker),
+                "Unexpected final value for worker " + worker
+            );
+        }
+    }
+
+    private void runConcurrently(int workerCount, WorkerTask task) throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(workerCount);
+        CountDownLatch ready = new CountDownLatch(workerCount);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>();
+
+        try {
+            for (int worker = 0; worker < workerCount; worker++) {
+                int workerId = worker;
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+
+                    if (!start.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException(
+                            "Timed out waiting for concurrent test start"
+                        );
+                    }
+
+                    task.run(workerId);
+                    return null;
+                }));
+            }
+
+            assertTrue(
+                ready.await(10, TimeUnit.SECONDS),
+                "Workers did not become ready in time"
+            );
+            start.countDown();
+
+            for (Future<?> future : futures) {
+                future.get(60, TimeUnit.SECONDS);
+            }
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+            assertTrue(
+                executor.awaitTermination(10, TimeUnit.SECONDS),
+                "Executor did not terminate"
+            );
+        }
+    }
+
+    @FunctionalInterface
+    private interface WorkerTask {
+        void run(int workerId) throws Exception;
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/RedisStoreKeyDetailsTest.java
+==========================================================================================
+
+package com.shantanu.redis;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.util.*;
+
+import org.junit.jupiter.api.Test;
+
+class RedisStoreKeyDetailsTest {
+
+    @Test
+    void keyDetailsMustIncludeValuesForAllFiveDataTypes() {
+
+        RedisStore store = new RedisStore();
+
+        store.set("city", "Hyderabad");
+
+        store.listPush(
+            "queue",
+            false,
+            List.of("one", "two")
+        );
+
+        store.hashSet(
+            "user",
+            Map.of("name", "Ada", "city", "London")
+        );
+
+        store.setAdd(
+            "tags",
+            List.of("redis", "java")
+        );
+
+        store.sortedSetAdd(
+            "scores",
+            Map.of("Ada", 9.0, "Grace", 10.0)
+        );
+
+        Map<String, Object> details =
+            store.keyDetailsWithValues();
+
+        assertEquals(5, details.size());
+
+        // String
+        Map<?, ?> city = (Map<?, ?>) details.get("city");
+        assertEquals("string", city.get("type"));
+        assertEquals("Hyderabad", city.get("value"));
+        assertEquals(-1L, city.get("ttlSeconds"));
+
+        // List
+        Map<?, ?> queue = (Map<?, ?>) details.get("queue");
+        assertEquals("list", queue.get("type"));
+        assertEquals(
+            List.of("one", "two"),
+            queue.get("value")
+        );
+
+        // Hash
+        Map<?, ?> user = (Map<?, ?>) details.get("user");
+        assertEquals("hash", user.get("type"));
+
+        Map<?, ?> hashValue = (Map<?, ?>) user.get("value");
+        assertEquals("Ada", hashValue.get("name"));
+        assertEquals("London", hashValue.get("city"));
+
+        // Set
+        Map<?, ?> tags = (Map<?, ?>) details.get("tags");
+        assertEquals("set", tags.get("type"));
+        assertEquals(
+            List.of("java", "redis"),
+            new ArrayList<>((Set<?>) tags.get("value"))
+        );
+
+        // Sorted set
+        Map<?, ?> scores = (Map<?, ?>) details.get("scores");
+        assertEquals("zset", scores.get("type"));
+
+        Map<?, ?> sortedValue = (Map<?, ?>) scores.get("value");
+        assertEquals(9.0, ((Number) sortedValue.get("Ada")).doubleValue());
+        assertEquals(10.0, ((Number) sortedValue.get("Grace")).doubleValue());
+    }
+}
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/RedisStorePersistenceConcurrencyTest.java
+==========================================================================================
+
+
+package com.shantanu.redis;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class RedisStorePersistenceConcurrencyTest {
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void concurrentIncrementsMustPersistCorrectValueAfterRestart()
+            throws Exception {
+
+        Path dumpPath = tempDir.resolve("concurrent-increments.json");
+
+        RedisStore store = new RedisStore(dumpPath);
+
+        int workerCount = 8;
+        int incrementsPerWorker = 25;
+        int expectedValue = workerCount * incrementsPerWorker;
+
+        runConcurrently(workerCount, worker -> {
+            for (int i = 0; i < incrementsPerWorker; i++) {
+                store.increment("shared-counter");
+            }
+        });
+
+        assertEquals(
+            Integer.toString(expectedValue),
+            store.get("shared-counter")
+        );
+
+        RedisStore restartedStore = new RedisStore(dumpPath);
+
+        assertEquals(
+            Integer.toString(expectedValue),
+            restartedStore.get("shared-counter"),
+            "Counter value was not correctly recovered after restart"
+        );
+    }
+
+    @Test
+    void concurrentIndependentKeyWritesMustPersistAfterRestart()
+            throws Exception {
+
+        Path dumpPath = tempDir.resolve("concurrent-keys.json");
+
+        RedisStore store = new RedisStore(dumpPath);
+
+        int workerCount = 8;
+        int writesPerWorker = 10;
+
+        runConcurrently(workerCount, worker -> {
+            String key = "worker-" + worker;
+
+            for (int i = 0; i < writesPerWorker; i++) {
+                store.set(key, "value-" + i);
+            }
+        });
+
+        assertEquals(workerCount, store.size());
+
+        RedisStore restartedStore = new RedisStore(dumpPath);
+
+        assertEquals(
+            workerCount,
+            restartedStore.size(),
+            "Not all keys were recovered after restart"
+        );
+
+        for (int worker = 0; worker < workerCount; worker++) {
+            assertEquals(
+                "value-" + (writesPerWorker - 1),
+                restartedStore.get("worker-" + worker),
+                "Unexpected recovered value for worker " + worker
+            );
+        }
+    }
+
+    private void runConcurrently(int workerCount, WorkerTask task)
+            throws Exception {
+
+        ExecutorService executor =
+            Executors.newFixedThreadPool(workerCount);
+
+        CountDownLatch ready = new CountDownLatch(workerCount);
+        CountDownLatch start = new CountDownLatch(1);
+
+        List<Future<?>> futures = new ArrayList<>();
+
+        try {
+            for (int worker = 0; worker < workerCount; worker++) {
+                int workerId = worker;
+
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+
+                    if (!start.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException(
+                            "Timed out waiting for concurrent test start"
+                        );
+                    }
+
+                    task.run(workerId);
+                    return null;
+                }));
+            }
+
+            assertTrue(
+                ready.await(10, TimeUnit.SECONDS),
+                "Workers did not become ready in time"
+            );
+
+            start.countDown();
+
+            for (Future<?> future : futures) {
+                future.get(60, TimeUnit.SECONDS);
+            }
+
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+
+            assertTrue(
+                executor.awaitTermination(10, TimeUnit.SECONDS),
+                "Executor did not terminate"
+            );
+        }
+    }
+
+    @FunctionalInterface
+    private interface WorkerTask {
+        void run(int workerId) throws Exception;
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/RedisStorePersistenceFailureTest.java
+==========================================================================================
+
+package com.shantanu.redis;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.stream.Stream;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class RedisStorePersistenceFailureTest {
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void failedSnapshotDirectoryCreationMustRollBackMemoryMutation() throws IOException {
+        Path parentIsAFile = tempDir.resolve("not-a-directory");
+        Files.writeString(parentIsAFile, "blocker");
+        RedisStore store = new RedisStore(parentIsAFile.resolve("dump.json"));
+
+        assertThrows(IllegalStateException.class,
+            () -> store.set("new-key", "new-value"));
+
+        assertNull(store.get("new-key"));
+        assertEquals(0, store.size());
+    }
+
+    @Test
+    void failedSnapshotReplacementMustRestoreLastPersistedStateAndCleanTempFile()
+            throws IOException {
+        Path dumpPath = tempDir.resolve("redisx.json");
+        RedisStore store = new RedisStore(dumpPath);
+        store.set("stable-key", "saved-value");
+
+        Files.delete(dumpPath);
+        Files.createDirectory(dumpPath);
+
+        assertThrows(IllegalStateException.class,
+            () -> store.set("new-key", "unsaved-value"));
+
+        assertEquals("saved-value", store.get("stable-key"));
+        assertNull(store.get("new-key"));
+
+        try (Stream<Path> files = Files.list(tempDir)) {
+            List<Path> remaining = files.toList();
+            assertEquals(1, remaining.size());
+            assertEquals(dumpPath, remaining.get(0));
+            assertFalse(Files.isRegularFile(dumpPath));
+        }
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/RedisStorePersistenceTest.java
+==========================================================================================
+
+package com.shantanu.redis;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class RedisStorePersistenceTest {
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void deletedKeyMustNotReturnAfterRestart() {
+        Path dumpFile = tempDir.resolve("redisx-del-test.json");
+        RedisStore store = new RedisStore(dumpFile);
+
+        store.set("keep", "hello");
+        store.set("delete", "remove-me");
+
+        assertTrue(store.delete("delete"));
+        assertFalse(store.exists("delete"));
+
+        RedisStore restartedStore = new RedisStore(dumpFile);
+
+        assertEquals("hello", restartedStore.get("keep"));
+        assertNull(restartedStore.get("delete"));
+    }
+
+    @Test
+    void flushDbMustRemainEffectiveAfterRestart() {
+        Path dumpFile = tempDir.resolve("redisx-flush-test.json");
+        RedisStore store = new RedisStore(dumpFile);
+
+        store.set("stringKey", "value");
+        store.listPush("listKey", false, List.of("item"));
+        store.hashSet("hashKey", Map.of("field", "value"));
+        store.setAdd("setKey", Set.of("member"));
+        store.sortedSetAdd("zsetKey", Map.of("member", 10.0));
+
+        assertEquals(5, store.size());
+
+        store.clear();
+
+        assertEquals(0, store.size());
+
+        RedisStore restartedStore = new RedisStore(dumpFile);
+
+        assertEquals(0, restartedStore.size());
+        assertNull(restartedStore.get("stringKey"));
+        assertFalse(restartedStore.exists("listKey"));
+        assertFalse(restartedStore.exists("hashKey"));
+        assertFalse(restartedStore.exists("setKey"));
+        assertFalse(restartedStore.exists("zsetKey"));
+    }
+
+    @Test
+    void corruptSnapshotMustBeBackedUpAndStartEmpty() throws IOException {
+        Path dumpFile = tempDir.resolve("redisx-corrupt-test.json");
+
+        Files.writeString(dumpFile, "{ invalid json content");
+
+        RedisStore store = new RedisStore(dumpFile);
+
+        assertEquals(0, store.size());
+        assertBackupExists(dumpFile);
+    }
+
+    @Test
+    void unsupportedFormatVersionMustBeBackedUpAndStartEmpty()
+            throws IOException {
+        Path dumpFile = tempDir.resolve("redisx-version-test.json");
+
+        Files.writeString(
+            dumpFile,
+            """
+            {
+              "formatVersion": 99,
+              "keys": {}
+            }
+            """
+        );
+
+        RedisStore store = new RedisStore(dumpFile);
+
+        assertEquals(0, store.size());
+        assertBackupExists(dumpFile);
+    }
+
+    @Test
+    void nullKeysMapMustBeRejected() throws IOException {
+        Path dumpFile = tempDir.resolve("redisx-null-keys-test.json");
+
+        Files.writeString(
+            dumpFile,
+            """
+            {
+              "formatVersion": 1,
+              "keys": null
+            }
+            """
+        );
+
+        RedisStore store = new RedisStore(dumpFile);
+
+        assertEquals(0, store.size());
+        assertBackupExists(dumpFile);
+    }
+
+    @Test
+    void invalidRecordMustNotLeavePartiallyLoadedData()
+            throws IOException {
+        Path dumpFile = tempDir.resolve("redisx-partial-test.json");
+
+        Files.writeString(
+            dumpFile,
+            """
+            {
+              "formatVersion": 1,
+              "keys": {
+                "validKey": {
+                  "type": "string",
+                  "value": "must-not-remain",
+                  "expiresAtMillis": 0
+                },
+                "invalidKey": null
+              }
+            }
+            """
+        );
+
+        RedisStore store = new RedisStore(dumpFile);
+
+        assertEquals(0, store.size());
+        assertNull(store.get("validKey"));
+        assertBackupExists(dumpFile);
+    }
+
+    @Test
+    void unsupportedDataTypeMustBeRejected() throws IOException {
+        Path dumpFile = tempDir.resolve("redisx-type-test.json");
+
+        Files.writeString(
+            dumpFile,
+            """
+            {
+              "formatVersion": 1,
+              "keys": {
+                "key": {
+                  "type": "unknown",
+                  "value": "value",
+                  "expiresAtMillis": 0
+                }
+              }
+            }
+            """
+        );
+
+        RedisStore store = new RedisStore(dumpFile);
+
+        assertEquals(0, store.size());
+        assertBackupExists(dumpFile);
+    }
+
+    @Test
+    void invalidStringValueShapeMustBeRejected() throws IOException {
+        Path dumpFile = tempDir.resolve("redisx-value-test.json");
+
+        Files.writeString(
+            dumpFile,
+            """
+            {
+              "formatVersion": 1,
+              "keys": {
+                "key": {
+                  "type": "string",
+                  "value": ["not", "a", "string"],
+                  "expiresAtMillis": 0
+                }
+              }
+            }
+            """
+        );
+
+        RedisStore store = new RedisStore(dumpFile);
+
+        assertEquals(0, store.size());
+        assertBackupExists(dumpFile);
+    }
+
+    @Test
+    void negativeExpiryTimestampMustBeRejected() throws IOException {
+        Path dumpFile = tempDir.resolve("redisx-expiry-test.json");
+
+        Files.writeString(
+            dumpFile,
+            """
+            {
+              "formatVersion": 1,
+              "keys": {
+                "key": {
+                  "type": "string",
+                  "value": "value",
+                  "expiresAtMillis": -1
+                }
+              }
+            }
+            """
+        );
+
+        RedisStore store = new RedisStore(dumpFile);
+
+        assertEquals(0, store.size());
+        assertBackupExists(dumpFile);
+    }
+
+    @Test
+    void expiredKeysMustBeDiscardedAndValidKeysMustSurviveRestart()
+            throws IOException {
+        Path dumpFile = tempDir.resolve("redisx-expired-recovery-test.json");
+
+        Files.writeString(
+            dumpFile,
+            """
+            {
+              "formatVersion": 1,
+              "keys": {
+                "expiredKey": {
+                  "type": "string",
+                  "value": "expired",
+                  "expiresAtMillis": 1
+                },
+                "permanentKey": {
+                  "type": "string",
+                  "value": "keep-me",
+                  "expiresAtMillis": 0
+                }
+              }
+            }
+            """
+        );
+
+        RedisStore store = new RedisStore(dumpFile);
+
+        assertEquals(1, store.size());
+        assertNull(store.get("expiredKey"));
+        assertEquals("keep-me", store.get("permanentKey"));
+        assertFalse(hasCorruptBackup(dumpFile));
+
+        // size() purges expired entries and persists the cleaned keyspace.
+        RedisStore restartedStore = new RedisStore(dumpFile);
+
+        assertEquals(1, restartedStore.size());
+        assertNull(restartedStore.get("expiredKey"));
+        assertEquals("keep-me", restartedStore.get("permanentKey"));
+    }
+
+    @Test
+    void allSupportedDataTypesMustSurviveRestart() {
+        Path dumpFile = tempDir.resolve("redisx-all-types-test.json");
+
+        RedisStore store = new RedisStore(dumpFile);
+
+        store.set("stringKey", "hello");
+        store.listPush("listKey", false, List.of("first", "second"));
+        store.hashSet(
+            "hashKey",
+            Map.of("name", "RedisX", "language", "Java")
+        );
+        store.setAdd("setKey", Set.of("red", "blue"));
+        store.sortedSetAdd(
+            "zsetKey",
+            Map.of("second", 2.0, "first", 1.0)
+        );
+
+        RedisStore restartedStore = new RedisStore(dumpFile);
+
+        assertEquals("hello", restartedStore.get("stringKey"));
+        assertEquals(
+            List.of("first", "second"),
+            restartedStore.listRange("listKey", 0, -1)
+        );
+        assertEquals(
+            Map.of("name", "RedisX", "language", "Java"),
+            restartedStore.hashGetAll("hashKey")
+        );
+        assertEquals(
+            Set.of("red", "blue"),
+            restartedStore.setMembers("setKey")
+        );
+        assertEquals(
+            List.of("first", "second"),
+            restartedStore.sortedSetRange("zsetKey", 0, -1)
+        );
+        assertEquals(5, restartedStore.size());
+    }
+
+    @Test
+    void validEmptyStructuresMustSurviveRestart() throws IOException {
+        Path dumpFile = tempDir.resolve("redisx-empty-structures-test.json");
+
+        Files.writeString(
+            dumpFile,
+            """
+            {
+              "formatVersion": 1,
+              "keys": {
+                "emptyList": {
+                  "type": "list",
+                  "value": [],
+                  "expiresAtMillis": 0
+                },
+                "emptySet": {
+                  "type": "set",
+                  "value": [],
+                  "expiresAtMillis": 0
+                },
+                "emptyHash": {
+                  "type": "hash",
+                  "value": {},
+                  "expiresAtMillis": 0
+                },
+                "emptySortedSet": {
+                  "type": "zset",
+                  "value": {},
+                  "expiresAtMillis": 0
+                }
+              }
+            }
+            """
+        );
+
+        RedisStore store = new RedisStore(dumpFile);
+
+        assertEquals(4, store.size());
+        assertEquals(List.of(), store.listRange("emptyList", 0, -1));
+        assertEquals(Set.of(), store.setMembers("emptySet"));
+        assertEquals(Map.of(), store.hashGetAll("emptyHash"));
+        assertEquals(
+            List.of(),
+            store.sortedSetRange("emptySortedSet", 0, -1)
+        );
+        assertFalse(hasCorruptBackup(dumpFile));
+
+        RedisStore restartedStore = new RedisStore(dumpFile);
+
+        assertEquals(4, restartedStore.size());
+        assertEquals("list", restartedStore.typeOf("emptyList"));
+        assertEquals("set", restartedStore.typeOf("emptySet"));
+        assertEquals("hash", restartedStore.typeOf("emptyHash"));
+        assertEquals("zset", restartedStore.typeOf("emptySortedSet"));
+    }
+
+    private void assertBackupExists(Path dumpFile) throws IOException {
+        assertFalse(
+            Files.exists(dumpFile),
+            "The invalid original snapshot should be moved"
+        );
+
+        assertTrue(
+            hasCorruptBackup(dumpFile),
+            "A corrupt snapshot backup should exist"
+        );
+    }
+
+    private boolean hasCorruptBackup(Path dumpFile) throws IOException {
+        try (var files = Files.list(tempDir)) {
+            return files.anyMatch(path ->
+                path.getFileName().toString().startsWith(
+                    dumpFile.getFileName() + ".corrupt-"
+                )
+            );
+        }
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/RedisStoreStructuresTest.java
+==========================================================================================
+
+package com.shantanu.redis;
+
+import static org.junit.jupiter.api.Assertions.*;
+import java.nio.file.Path;
+import java.util.*;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class RedisStoreStructuresTest {
+    @Test void listOperationsPreserveOrder(){RedisStore s=new RedisStore();s.listPush("q",false,List.of("a","b"));s.listPush("q",true,List.of("x"));assertEquals(List.of("x","a","b"),s.listRange("q",0,-1));assertEquals("x",s.listPop("q",true));assertEquals("b",s.listPop("q",false));}
+    @Test void hashOperationsAddAndReadFields(){RedisStore s=new RedisStore();assertEquals(2,s.hashSet("user",Map.of("name","Ada","city","London")));assertEquals("Ada",s.hashGet("user","name"));assertEquals(2,s.hashGetAll("user").size());assertEquals(0,s.hashSet("user",Map.of("name","Grace")));}
+    @Test void setOperationsCountUniqueMembers(){RedisStore s=new RedisStore();assertEquals(2,s.setAdd("tags",List.of("java","db","java")));assertEquals(Set.of("java","db"),s.setMembers("tags"));assertEquals(1,s.setRemove("tags",List.of("db")));}
+    @Test void sortedSetReturnsMembersByScore(){RedisStore s=new RedisStore();s.sortedSetAdd("scores",Map.of("Ada",9.0,"Linus",7.5,"Grace",10.0));assertEquals(List.of("Linus","Ada","Grace"),s.sortedSetRange("scores",0,-1));}
+    @Test void wrongTypeOperationIsRejected(){RedisStore s=new RedisStore();s.set("k","v");assertThrows(IllegalArgumentException.class,()->s.listRange("k",0,-1));}
+    @Test void snapshotSurvivesRestart(@TempDir Path dir){Path dump=dir.resolve("dump.json");RedisStore first=new RedisStore(dump);first.set("city","Hyderabad");first.listPush("queue",false,List.of("one","two"));first.sortedSetAdd("scores",Map.of("Ada",9.0,"Linus",7.5,"Grace",10.0));first.hashSet("user",Map.of("name","Ada","city","London"));first.setAdd("tags",List.of("java","db"));RedisStore second=new RedisStore(dump);assertEquals("Hyderabad",second.get("city"));assertEquals(List.of("one","two"),second.listRange("queue",0,-1));assertEquals(List.of("Linus","Ada","Grace"),second.sortedSetRange("scores",0,-1));assertEquals("Ada",second.hashGet("user","name"));assertEquals("London",second.hashGet("user","city"));assertEquals(Set.of("java","db"),second.setMembers("tags"));}
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/RedisStoreTest.java
+==========================================================================================
+
+
+package com.shantanu.redis;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+public class RedisStoreTest {
+
+    private RedisStore redisStore;
+
+    @BeforeEach
+    void setUp() {
+        redisStore = new RedisStore();
+    }
+
+    // ---------------- BASIC STRING TESTS ----------------
+
+    @Test
+    void shouldStoreKeyValuePair() {
+        redisStore.set("name", "Shantanu");
+
+        assertEquals("Shantanu", redisStore.get("name"));
+    }
+
+    @Test
+    void shouldRetrieveExistingValue() {
+        redisStore.set("city", "Hyderabad");
+
+        String result = redisStore.get("city");
+
+        assertEquals("Hyderabad", result);
+    }
+
+    @Test
+    void shouldReturnNullForMissingKey() {
+        String result = redisStore.get("unknown");
+
+        assertNull(result);
+    }
+
+    @Test
+    void shouldDeleteExistingKey() {
+        redisStore.set("name", "Shantanu");
+
+        boolean result = redisStore.delete("name");
+
+        assertTrue(result);
+        assertNull(redisStore.get("name"));
+    }
+
+    @Test
+    void shouldReturnFalseWhenDeletingMissingKey() {
+        boolean result = redisStore.delete("unknown");
+
+        assertFalse(result);
+    }
+
+    @Test
+    void shouldOverwriteExistingValue() {
+        redisStore.set("language", "Python");
+        redisStore.set("language", "Java");
+
+        assertEquals("Java", redisStore.get("language"));
+    }
+
+    @Test
+    void shouldStoreMultipleIndependentKeys() {
+        redisStore.set("city", "Hyderabad");
+        redisStore.set("country", "India");
+
+        assertEquals("Hyderabad", redisStore.get("city"));
+        assertEquals("India", redisStore.get("country"));
+    }
+
+    // ---------------- CONCURRENCY TEST ----------------
+
+    @Test
+    void shouldHandleConcurrentWritesAndReads() throws Exception {
+
+        int numberOfThreads = 8;
+        int keysPerThread = 500;
+
+        ExecutorService executor =
+                Executors.newFixedThreadPool(numberOfThreads);
+
+        List<Future<?>> futures = new ArrayList<>();
+
+        try {
+
+            for (int threadNumber = 0;
+                 threadNumber < numberOfThreads;
+                 threadNumber++) {
+
+                final int currentThread = threadNumber;
+
+                Future<?> future = executor.submit(() -> {
+
+                    for (int i = 0; i < keysPerThread; i++) {
+
+                        String key =
+                                "thread-" + currentThread + "-key-" + i;
+
+                        String value =
+                                "value-" + currentThread + "-" + i;
+
+                        redisStore.set(key, value);
+
+                        String actualValue = redisStore.get(key);
+
+                        if (!value.equals(actualValue)) {
+                            throw new AssertionError(
+                                    "Incorrect value for key: " + key
+                            );
+                        }
+                    }
+                });
+
+                futures.add(future);
+            }
+
+            // Wait for all threads to finish.
+            for (Future<?> future : futures) {
+                future.get();
+            }
+
+            // Verify all 4,000 stored values.
+            for (int threadNumber = 0;
+                 threadNumber < numberOfThreads;
+                 threadNumber++) {
+
+                for (int i = 0; i < keysPerThread; i++) {
+
+                    String key =
+                            "thread-" + threadNumber + "-key-" + i;
+
+                    String expectedValue =
+                            "value-" + threadNumber + "-" + i;
+
+                    assertEquals(expectedValue, redisStore.get(key));
+                }
+            }
+
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    // ---------------- KEYS PATTERN TEST ----------------
+
+    @Test
+    void shouldSupportNegatedCharacterClassInKeysPattern() {
+        redisStore.set("apple", "fruit");
+        redisStore.set("banana", "fruit");
+        redisStore.set("cherry", "fruit");
+
+        assertEquals(
+                List.of("banana", "cherry"),
+                redisStore.keys("[^a]*")
+        );
+    }
+
+    // ---------------- SORTED SET TESTS ----------------
+
+    @Test
+    void shouldSortMembersByScoreAndThenByMemberName() {
+
+        redisStore.sortedSetAdd(
+                "scores",
+                Map.of(
+                        "beta", 5.0,
+                        "alpha", 5.0,
+                        "gamma", 1.0
+                )
+        );
+
+        assertEquals(
+                List.of("gamma", "alpha", "beta"),
+                redisStore.sortedSetRange("scores", 0, -1)
+        );
+    }
+
+    @Test
+    void shouldUpdateExistingSortedSetMemberScore() {
+
+        redisStore.sortedSetAdd(
+                "scores",
+                Map.of(
+                        "alpha", 10.0,
+                        "beta", 20.0
+                )
+        );
+
+        // Updating an existing member should not increase the member count.
+        assertEquals(
+                0,
+                redisStore.sortedSetAdd(
+                        "scores",
+                        Map.of("alpha", 5.0)
+                )
+        );
+
+        assertEquals(
+                List.of("alpha", "beta"),
+                redisStore.sortedSetRange("scores", 0, -1)
+        );
+    }
+
+    @Test
+    void shouldPersistAndReloadSortedSet(@TempDir Path tempDir) {
+
+        Path dumpPath = tempDir.resolve("redisx-dump.json");
+
+        RedisStore originalStore = new RedisStore(dumpPath);
+
+        originalStore.sortedSetAdd(
+                "scores",
+                Map.of(
+                        "beta", 20.0,
+                        "alpha", 10.0,
+                        "gamma", 30.0
+                )
+        );
+
+        // Simulate restarting RedisX by creating another store
+        // using the same persistence file.
+        RedisStore restartedStore = new RedisStore(dumpPath);
+
+        assertEquals(
+                List.of("alpha", "beta", "gamma"),
+                restartedStore.sortedSetRange("scores", 0, -1)
+        );
+    }
+
+    // ---------------- SORTED SET VALIDATION TESTS ----------------
+
+    @Test
+    void sortedSetShouldRejectNonFiniteScores() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> redisStore.sortedSetAdd(
+                        "scores",
+                        Map.of("nan", Double.NaN)
+                )
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> redisStore.sortedSetAdd(
+                        "scores",
+                        Map.of("infinity", Double.POSITIVE_INFINITY)
+                )
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> redisStore.sortedSetAdd(
+                        "scores",
+                        Map.of("negative-infinity", Double.NEGATIVE_INFINITY)
+                )
+        );
+    }
+
+    @Test
+    void sortedSetShouldRejectNullMemberAndNullScore() {
+
+        Map<String, Double> nullMember = new LinkedHashMap<>();
+        nullMember.put(null, 10.0);
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> redisStore.sortedSetAdd("scores", nullMember)
+        );
+
+        Map<String, Double> nullScore = new LinkedHashMap<>();
+        nullScore.put("member", null);
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> redisStore.sortedSetAdd("scores", nullScore)
+        );
+    }
+
+    @Test
+    void sortedSetShouldRejectNullAndEmptyInput() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> redisStore.sortedSetAdd("scores", null)
+        );
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> redisStore.sortedSetAdd("scores", Map.of())
+        );
+    }
+
+    @Test
+    void invalidSortedSetInputShouldNotPartiallyModifyExistingData() {
+
+        redisStore.sortedSetAdd(
+                "scores",
+                Map.of("existing", 10.0)
+        );
+
+        Map<String, Double> invalidEntries = new LinkedHashMap<>();
+        invalidEntries.put("new-member", 20.0);
+        invalidEntries.put("invalid-member", Double.NaN);
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> redisStore.sortedSetAdd("scores", invalidEntries)
+        );
+
+        assertEquals(
+                List.of("existing"),
+                redisStore.sortedSetRange("scores", 0, -1)
+        );
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/RedisStoreTtlTest.java
+==========================================================================================
+
+package com.shantanu.redis;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import org.junit.jupiter.api.Test;
+
+class RedisStoreTtlTest {
+
+    @Test
+    void persistentKeyReportsMinusOne() {
+        RedisStore store = new RedisStore();
+
+        store.set("a", "b");
+
+        assertEquals(-1, store.ttl("a"));
+    }
+
+    @Test
+    void missingKeyReportsMinusTwo() {
+        assertEquals(-2, new RedisStore().ttl("missing"));
+    }
+
+    @Test
+    void expiresKey() throws Exception {
+        RedisStore store = new RedisStore();
+
+        store.set("short", "v", Duration.ofMillis(100));
+
+        Thread.sleep(200);
+
+        assertNull(store.get("short"));
+        assertEquals(-2, store.ttl("short"));
+    }
+
+    @Test
+    void persistRemovesExpiration() {
+        RedisStore store = new RedisStore();
+
+        store.set("a", "b", Duration.ofSeconds(30));
+
+        assertTrue(store.persist("a"));
+        assertEquals(-1, store.ttl("a"));
+    }
+
+    @Test
+    void rejectsSubMillisecondTtl() {
+        RedisStore store = new RedisStore();
+
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> store.set("tiny", "value", Duration.ofNanos(1))
+        );
+
+        assertFalse(store.exists("tiny"));
+    }
+
+    @Test
+    void rejectsExtremelyLargeTtl() {
+        RedisStore store = new RedisStore();
+
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> store.set(
+                "huge",
+                "value",
+                Duration.ofSeconds(Long.MAX_VALUE)
+            )
+        );
+
+        assertFalse(store.exists("huge"));
+    }
+
+    @Test
+    void rejectsTtlTimestampOverflow() {
+        RedisStore store = new RedisStore();
+
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> store.set(
+                "overflow",
+                "value",
+                Duration.ofMillis(Long.MAX_VALUE)
+            )
+        );
+
+        assertFalse(store.exists("overflow"));
+    }
+
+    @Test
+    void failedExpireDoesNotChangeExistingKey() {
+        RedisStore store = new RedisStore();
+
+        store.set("existing", "value");
+
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> store.expire(
+                "existing",
+                Duration.ofMillis(Long.MAX_VALUE)
+            )
+        );
+
+        assertEquals("value", store.get("existing"));
+        assertEquals(-1, store.ttl("existing"));
+    }
+
+    @Test
+    void zeroTtlRemovesExistingKey() {
+        RedisStore store = new RedisStore();
+
+        store.set("existing", "value");
+
+        assertTrue(store.expire("existing", Duration.ZERO));
+        assertFalse(store.exists("existing"));
+    }
+
+    @Test
+    void negativeTtlRemovesExistingKey() {
+        RedisStore store = new RedisStore();
+
+        store.set("existing", "value");
+
+        assertTrue(store.expire("existing", Duration.ofSeconds(-1)));
+        assertFalse(store.exists("existing"));
+    }
+
+    @Test
+    void expireReturnsFalseForMissingKey() {
+        RedisStore store = new RedisStore();
+
+        assertFalse(store.expire("missing", Duration.ofSeconds(5)));
+        assertEquals(-2, store.ttl("missing"));
+    }
+
+    @Test
+    void persistReturnsFalseForMissingOrPersistentKey() {
+        RedisStore store = new RedisStore();
+
+        assertFalse(store.persist("missing"));
+
+        store.set("persistent", "value");
+
+        assertFalse(store.persist("persistent"));
+        assertEquals(-1, store.ttl("persistent"));
+    }
+
+    @Test
+    void positiveExpireSetsOrRefreshesExpiration() {
+        RedisStore store = new RedisStore();
+
+        store.set("key", "value");
+
+        assertTrue(store.expire("key", Duration.ofSeconds(20)));
+
+        long ttl = store.ttl("key");
+        assertTrue(ttl >= 18 && ttl <= 20, "Unexpected TTL: " + ttl);
+    }
+
+    @Test
+    void stringMutationsPreserveExistingTtl() {
+        RedisStore store = new RedisStore();
+
+        store.set("append", "a", Duration.ofSeconds(20));
+        store.set("increment", "1", Duration.ofSeconds(20));
+
+        assertEquals(2, store.append("append", "b"));
+        assertEquals(2, store.increment("increment"));
+
+        assertTrue(store.ttl("append") > 0);
+        assertTrue(store.ttl("increment") > 0);
+    }
+
+    @Test
+    void collectionMutationsPreserveExistingTtl() {
+        RedisStore store = new RedisStore();
+
+        store.set("list", "placeholder", Duration.ofSeconds(20));
+        store.set("hash", "placeholder", Duration.ofSeconds(20));
+        store.set("set", "placeholder", Duration.ofSeconds(20));
+        store.set("zset", "placeholder", Duration.ofSeconds(20));
+
+        // Replace each value with its collection type, then assign a TTL.
+        store.delete("list");
+        store.delete("hash");
+        store.delete("set");
+        store.delete("zset");
+
+        store.listPush("list", false, List.of("one"));
+        store.hashSet("hash", Map.of("field", "value"));
+        store.setAdd("set", Set.of("member"));
+        store.sortedSetAdd("zset", Map.of("member", 1.0));
+
+        assertTrue(store.expire("list", Duration.ofSeconds(20)));
+        assertTrue(store.expire("hash", Duration.ofSeconds(20)));
+        assertTrue(store.expire("set", Duration.ofSeconds(20)));
+        assertTrue(store.expire("zset", Duration.ofSeconds(20)));
+
+        store.listPush("list", false, List.of("two"));
+        store.hashSet("hash", Map.of("field2", "value2"));
+        store.setAdd("set", Set.of("member2"));
+        store.sortedSetAdd("zset", Map.of("member2", 2.0));
+
+        assertTrue(store.ttl("list") > 0);
+        assertTrue(store.ttl("hash") > 0);
+        assertTrue(store.ttl("set") > 0);
+        assertTrue(store.ttl("zset") > 0);
+    }
+
+    @Test
+    void expiredCollectionKeyIsRemovedWhenAccessed() throws Exception {
+        RedisStore store = new RedisStore();
+
+        store.listPush("list", false, List.of("value"));
+        assertTrue(store.expire("list", Duration.ofMillis(100)));
+
+        Thread.sleep(200);
+
+        assertEquals(List.of(), store.listRange("list", 0, -1));
+        assertEquals(-2, store.ttl("list"));
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/api/RedisControllerIntegrationTest.java
+==========================================================================================
+
+package com.shantanu.redis.api;
+
+import com.shantanu.redis.security.StandaloneSecurityConfiguration;
+import org.springframework.context.annotation.Import;
+
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import com.shantanu.redis.RedisStore;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.context.annotation.Import;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+
+@WebMvcTest(RedisController.class)
+@Import({
+    GlobalExceptionHandler.class,
+    StandaloneSecurityConfiguration.class
+})
+class RedisControllerIntegrationTest {
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @MockitoBean
+    private RedisStore store;
+
+    @MockitoBean
+    private TcpServerRunner tcpServer;
+
+    @Test
+    void putKeyShouldStoreValueAndReturnOk() throws Exception {
+        String body = """
+            {
+              "key": "city",
+              "value": "Hyderabad"
+            }
+            """;
+
+        mockMvc.perform(put("/api/keys")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.status").value("OK"))
+            .andExpect(jsonPath("$.key").value("city"));
+
+        verify(store).set("city", "Hyderabad");
+    }
+
+    @Test
+    void putKeyShouldRejectBlankKey() throws Exception {
+        String body = """
+            {
+              "key": " ",
+              "value": "Hyderabad"
+            }
+            """;
+
+        mockMvc.perform(put("/api/keys")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+            .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void putKeyShouldRejectNonPositiveTtl() throws Exception {
+        String body = """
+            {
+              "key": "city",
+              "value": "Hyderabad",
+              "ttlSeconds": 0
+            }
+            """;
+
+        mockMvc.perform(put("/api/keys")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+            .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void getKeyShouldReturnValueAndTtl() throws Exception {
+        when(store.get("city")).thenReturn("Hyderabad");
+        when(store.ttl("city")).thenReturn(120L);
+
+        mockMvc.perform(get("/api/keys/city"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.key").value("city"))
+            .andExpect(jsonPath("$.value").value("Hyderabad"))
+            .andExpect(jsonPath("$.ttlSeconds").value(120));
+    }
+
+    @Test
+    void getMissingKeyShouldReturnNotFound() throws Exception {
+        when(store.get("missing")).thenReturn(null);
+
+        mockMvc.perform(get("/api/keys/missing"))
+            .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void deleteKeyShouldReturnDeletionResult() throws Exception {
+        when(store.delete("city")).thenReturn(true);
+
+        mockMvc.perform(delete("/api/keys/city"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.deleted").value(true));
+
+        verify(store).delete("city");
+    }
+
+    @Test
+    void commandEndpointShouldExecutePing() throws Exception {
+        String body = """
+            {
+              "args": ["PING"]
+            }
+            """;
+
+        mockMvc.perform(post("/api/commands")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.response").value(
+                org.hamcrest.Matchers.startsWith("+PONG")
+            ));
+    }
+
+    @Test
+    void commandEndpointShouldRejectEmptyArguments() throws Exception {
+        String body = """
+            {
+              "args": []
+            }
+            """;
+
+        mockMvc.perform(post("/api/commands")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+            .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void malformedJsonShouldReturnBadRequest() throws Exception {
+        mockMvc.perform(put("/api/keys")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{ invalid json"))
+            .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void statsEndpointShouldReturnStoreKeyCount() throws Exception {
+        when(store.size()).thenReturn(3);
+
+        mockMvc.perform(get("/api/stats"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.keyCount").value(3))
+            .andExpect(jsonPath("$.protocol").value("RESP2"));
+    }
+
+    @Test
+    void flushEndpointShouldClearDatabase() throws Exception {
+        mockMvc.perform(delete("/api/database"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.status").value("OK"));
+
+        verify(store).clear();
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/api/RedisControllerReadEndpointsTest.java
+==========================================================================================
+
+package com.shantanu.redis.api;
+
+import com.shantanu.redis.security.StandaloneSecurityConfiguration;
+import org.springframework.context.annotation.Import;
+
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verify;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import java.util.Map;
+import java.util.Set;
+
+import com.shantanu.redis.RedisStore;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+
+@WebMvcTest(RedisController.class)
+@Import(StandaloneSecurityConfiguration.class)
+class RedisControllerReadEndpointsTest {
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @MockitoBean
+    private RedisStore store;
+
+    @MockitoBean
+    private TcpServerRunner tcpServer;
+
+    @Test
+    void keysEndpointShouldReturnStringSnapshot() throws Exception {
+        when(store.snapshot()).thenReturn(Map.of(
+            "city", "Hyderabad",
+            "language", "Java"
+        ));
+
+        mockMvc.perform(get("/api/keys"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.city").value("Hyderabad"))
+            .andExpect(jsonPath("$.language").value("Java"));
+
+        verify(store).snapshot();
+    }
+
+    @Test
+    void keyDetailsEndpointShouldReturnMetadata() throws Exception {
+        when(store.keyDetails()).thenReturn(Map.of(
+            "city", Map.of("type", "string", "ttlSeconds", -1),
+            "tasks", Map.of("type", "list", "ttlSeconds", -1)
+        ));
+
+        mockMvc.perform(get("/api/key-details"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.city.type").value("string"))
+            .andExpect(jsonPath("$.tasks.type").value("list"));
+    }
+
+    @Test
+    void fullKeyDetailsEndpointShouldReturnValuesAndTypes() throws Exception {
+        when(store.keyDetailsWithValues()).thenReturn(Map.of(
+            "city", Map.of(
+                "type", "string",
+                "value", "Hyderabad",
+                "ttlSeconds", -1
+            ),
+            "skills", Map.of(
+                "type", "set",
+                "value", Set.of("Java", "Redis"),
+                "ttlSeconds", -1
+            )
+        ));
+
+        mockMvc.perform(get("/api/key-details/full"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.city.type").value("string"))
+            .andExpect(jsonPath("$.city.value").value("Hyderabad"))
+            .andExpect(jsonPath("$.skills.type").value("set"))
+            .andExpect(jsonPath("$.skills.value").isArray());
+    }
+
+    @Test
+    void metricsEndpointShouldReturnStoreMetrics() throws Exception {
+        when(store.metrics()).thenReturn(Map.of(
+            "commandsProcessed", 12,
+            "activeKeys", 3,
+            "connectionsAccepted", 2,
+            "uptimeSeconds", 40
+        ));
+
+        mockMvc.perform(get("/api/metrics"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.commandsProcessed").value(12))
+            .andExpect(jsonPath("$.activeKeys").value(3))
+            .andExpect(jsonPath("$.connectionsAccepted").value(2));
+    }
+
+    @Test
+    void healthEndpointShouldReturnUpWhenTcpServerIsRunning() throws Exception {
+        when(tcpServer.isRunning()).thenReturn(true);
+        when(tcpServer.getState())
+            .thenReturn(TcpServerRunner.ListenerState.RUNNING);
+        when(tcpServer.getPort()).thenReturn(6380);
+
+        mockMvc.perform(get("/api/health"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.status").value("UP"))
+            .andExpect(jsonPath("$.service").value("RedisX"))
+            .andExpect(jsonPath("$.tcpPort").value(6380))
+            .andExpect(jsonPath("$.tcpStatus").value("RUNNING"));
+    }
+
+    @Test
+    void healthEndpointShouldReturnUnavailableWhenTcpServerIsStopped() throws Exception {
+        when(tcpServer.isRunning()).thenReturn(false);
+        when(tcpServer.getState())
+            .thenReturn(TcpServerRunner.ListenerState.STOPPED);
+        when(tcpServer.getPort()).thenReturn(6380);
+        when(tcpServer.getFailureReason()).thenReturn(null);
+
+        mockMvc.perform(get("/api/health"))
+            .andExpect(status().isServiceUnavailable())
+            .andExpect(jsonPath("$.status").value("DOWN"))
+            .andExpect(jsonPath("$.tcpStatus").value("STOPPED"));
+    }
+
+    @Test
+    void healthEndpointShouldExposeFailureReasonWhenPresent() throws Exception {
+        when(tcpServer.isRunning()).thenReturn(false);
+        when(tcpServer.getState())
+            .thenReturn(TcpServerRunner.ListenerState.FAILED);
+        when(tcpServer.getPort()).thenReturn(6380);
+        when(tcpServer.getFailureReason()).thenReturn("Address already in use");
+
+        mockMvc.perform(get("/api/health"))
+            .andExpect(status().isServiceUnavailable())
+            .andExpect(jsonPath("$.status").value("DOWN"))
+            .andExpect(jsonPath("$.tcpError").value("Address already in use"));
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/api/RedisControllerRealStoreIntegrationTest.java
+==========================================================================================
+
+package com.shantanu.redis.api;
+
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import java.util.UUID;
+
+import com.shantanu.redis.RedisStore;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+
+@SpringBootTest(properties = {
+    "redisx.persistence.file=target/test-data/redisx-rest-real-store-test.json"
+})
+@AutoConfigureMockMvc
+class RedisControllerRealStoreIntegrationTest {
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    /*
+     * This is the real RedisStore bean created by RedisXApplication.
+     * Only the TCP listener is mocked so this test does not bind port 6380.
+     */
+    @Autowired
+    private RedisStore store;
+
+    @MockitoBean
+    private TcpServerRunner tcpServer;
+
+    private String key;
+
+    @BeforeEach
+    void setUp() {
+        key = "rest-integration-" + UUID.randomUUID();
+        store.delete(key);
+    }
+
+    @AfterEach
+    void cleanUp() {
+        store.delete(key);
+    }
+
+    @Test
+    void shouldCreateReadAndDeleteKeyThroughHttpUsingRealStore()
+        throws Exception {
+
+        // 1. Create a key through the actual REST endpoint.
+        mockMvc.perform(put("/api/keys")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                    {
+                      "key": "%s",
+                      "value": "RedisX real-store integration"
+                    }
+                    """.formatted(key)))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.status").value("OK"))
+            .andExpect(jsonPath("$.key").value(key));
+
+        // Confirm the controller wrote to the real RedisStore bean.
+        org.junit.jupiter.api.Assertions.assertEquals(
+            "RedisX real-store integration",
+            store.get(key)
+        );
+
+        // 2. Read the same key through HTTP.
+        mockMvc.perform(get("/api/keys/{key}", key))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.key").value(key))
+            .andExpect(jsonPath("$.value")
+                .value("RedisX real-store integration"))
+            .andExpect(jsonPath("$.ttlSeconds").value(-1));
+
+        // 3. Delete the key through HTTP.
+        mockMvc.perform(delete("/api/keys/{key}", key))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.deleted").value(true));
+
+        // 4. Verify it is absent from the real store and REST API.
+        org.junit.jupiter.api.Assertions.assertNull(store.get(key));
+
+        mockMvc.perform(get("/api/keys/{key}", key))
+            .andExpect(status().isNotFound());
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/api/RedisHealthEndpointTest.java
+==========================================================================================
+
+
+package com.shantanu.redis.api;
+
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+import com.shantanu.redis.RedisStore;
+import com.shantanu.redis.api.TcpServerRunner.ListenerState;
+import com.shantanu.redis.oracle.OracleAuditService;
+
+class RedisHealthEndpointTest {
+
+    private MockMvc mockMvc;
+
+    private TcpServerRunner tcpServer;
+
+    @BeforeEach
+    void setUp() {
+
+        RedisStore store = mock(RedisStore.class);
+
+        @SuppressWarnings("unchecked")
+        ObjectProvider<OracleAuditService> audit =
+            mock(ObjectProvider.class);
+
+        tcpServer = mock(TcpServerRunner.class);
+
+        RedisController controller =
+            new RedisController(store, audit, tcpServer);
+
+        mockMvc = MockMvcBuilders
+            .standaloneSetup(controller)
+            .build();
+    }
+
+    @Test
+    void healthShouldReturnUpWhenTcpListenerIsRunning()
+            throws Exception {
+
+        when(tcpServer.isRunning()).thenReturn(true);
+        when(tcpServer.getState()).thenReturn(ListenerState.RUNNING);
+        when(tcpServer.getPort()).thenReturn(6380);
+        when(tcpServer.getFailureReason()).thenReturn(null);
+
+        mockMvc.perform(get("/api/health"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.status").value("UP"))
+            .andExpect(jsonPath("$.service").value("RedisX"))
+            .andExpect(jsonPath("$.tcpPort").value(6380))
+            .andExpect(jsonPath("$.tcpStatus").value("RUNNING"))
+            .andExpect(jsonPath("$.tcpError").doesNotExist());
+    }
+
+    @Test
+    void healthShouldReturnStartingWhenTcpListenerIsStarting()
+            throws Exception {
+
+        when(tcpServer.isRunning()).thenReturn(false);
+        when(tcpServer.getState()).thenReturn(ListenerState.STARTING);
+        when(tcpServer.getPort()).thenReturn(6380);
+        when(tcpServer.getFailureReason()).thenReturn(null);
+
+        mockMvc.perform(get("/api/health"))
+            .andExpect(status().isServiceUnavailable())
+            .andExpect(jsonPath("$.status").value("STARTING"))
+            .andExpect(jsonPath("$.service").value("RedisX"))
+            .andExpect(jsonPath("$.tcpPort").value(6380))
+            .andExpect(jsonPath("$.tcpStatus").value("STARTING"))
+            .andExpect(jsonPath("$.tcpError").doesNotExist());
+    }
+
+    @Test
+    void healthShouldReturnDownWhenTcpListenerFails()
+            throws Exception {
+
+        when(tcpServer.isRunning()).thenReturn(false);
+        when(tcpServer.getState()).thenReturn(ListenerState.FAILED);
+        when(tcpServer.getPort()).thenReturn(6380);
+        when(tcpServer.getFailureReason())
+            .thenReturn("Address already in use");
+
+        mockMvc.perform(get("/api/health"))
+            .andExpect(status().isServiceUnavailable())
+            .andExpect(jsonPath("$.status").value("DOWN"))
+            .andExpect(jsonPath("$.service").value("RedisX"))
+            .andExpect(jsonPath("$.tcpPort").value(6380))
+            .andExpect(jsonPath("$.tcpStatus").value("FAILED"))
+            .andExpect(jsonPath("$.tcpError")
+                .value("Address already in use"));
+    }
+
+    @Test
+    void healthShouldReturnDownWhenTcpListenerIsStopped()
+            throws Exception {
+
+        when(tcpServer.isRunning()).thenReturn(false);
+        when(tcpServer.getState()).thenReturn(ListenerState.STOPPED);
+        when(tcpServer.getPort()).thenReturn(6380);
+        when(tcpServer.getFailureReason()).thenReturn(null);
+
+        mockMvc.perform(get("/api/health"))
+            .andExpect(status().isServiceUnavailable())
+            .andExpect(jsonPath("$.status").value("DOWN"))
+            .andExpect(jsonPath("$.service").value("RedisX"))
+            .andExpect(jsonPath("$.tcpPort").value(6380))
+            .andExpect(jsonPath("$.tcpStatus").value("STOPPED"))
+            .andExpect(jsonPath("$.tcpError").doesNotExist());
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/api/RedisRestExceptionHandlerTest.java
+==========================================================================================
+
+package com.shantanu.redis.api;
+
+import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+import com.shantanu.redis.RedisStore;
+import com.shantanu.redis.oracle.OracleAuditService;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+class RedisRestExceptionHandlerTest {
+
+    private RedisStore store;
+    private TcpServerRunner tcpServer;
+    private ObjectProvider<OracleAuditService> audit;
+    private MockMvc mvc;
+
+    @SuppressWarnings("unchecked")
+    @BeforeEach
+    void setUp() {
+        store = mock(RedisStore.class);
+        tcpServer = mock(TcpServerRunner.class);
+        audit = mock(ObjectProvider.class);
+
+        RedisController controller = new RedisController(store, audit, tcpServer);
+        mvc = MockMvcBuilders.standaloneSetup(controller)
+            .setControllerAdvice(new GlobalExceptionHandler())
+            .build();
+    }
+
+    @Test
+    void blankKeyReturnsBadRequest() throws Exception {
+        mvc.perform(put("/api/keys")
+                .contentType("application/json")
+                .content("{\"key\":\"  \",\"value\":\"v\"}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.status").value(400))
+            .andExpect(jsonPath("$.path").value("/api/keys"));
+
+        verifyNoInteractions(store);
+    }
+
+    @Test
+    void malformedJsonReturnsBadRequest() throws Exception {
+        mvc.perform(put("/api/keys")
+                .contentType("application/json")
+                .content("{not-json"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.message").value("Malformed or missing JSON request body"));
+    }
+
+    @Test
+    void nonPositiveTtlReturnsBadRequest() throws Exception {
+        mvc.perform(put("/api/keys")
+                .contentType("application/json")
+                .content("{\"key\":\"name\",\"value\":\"value\",\"ttlSeconds\":0}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.message").value("ttlSeconds must be positive"));
+
+        verifyNoInteractions(store);
+    }
+
+    @Test
+    void missingKeyReturnsNotFound() throws Exception {
+        when(store.get("missing")).thenReturn(null);
+
+        mvc.perform(get("/api/keys/missing"))
+            .andExpect(status().isNotFound())
+            .andExpect(jsonPath("$.status").value(404))
+            .andExpect(jsonPath("$.message").value("Key not found or key is not a string"));
+    }
+
+    @Test
+    void illegalArgumentReturnsBadRequest() throws Exception {
+        doThrow(new IllegalArgumentException("TTL is too large"))
+            .when(store).set(eq("name"), eq("value"), any());
+
+        mvc.perform(put("/api/keys")
+                .contentType("application/json")
+                .content("{\"key\":\"name\",\"value\":\"value\",\"ttlSeconds\":9223372036854775807}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.message").value("TTL is too large"));
+    }
+
+    @Test
+    void storageFailureReturnsSafeInternalServerError() throws Exception {
+        doThrow(new IllegalStateException("disk path contains private details"))
+            .when(store).set("name", "value");
+
+        mvc.perform(put("/api/keys")
+                .contentType("application/json")
+                .content("{\"key\":\"name\",\"value\":\"value\"}"))
+            .andExpect(status().isInternalServerError())
+            .andExpect(jsonPath("$.status").value(500))
+            .andExpect(jsonPath("$.message").value("A server-side storage or application error occurred"))
+            .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("private details"))));
+    }
+
+    @Test
+    void unknownRedisCommandKeepsExistingRespResponseContract() throws Exception {
+        mvc.perform(post("/api/commands")
+                .contentType("application/json")
+                .content("{\"args\":[\"NOT_A_COMMAND\"]}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.response").value("-ERR unknown command\r\n"));
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/api/RedisTcpIntegrationTest.java
+==========================================================================================
+
+
+package com.shantanu.redis.api;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.DefaultApplicationArguments;
+
+import com.shantanu.redis.RedisStore;
+import com.shantanu.redis.api.TcpServerRunner.ListenerState;
+
+class RedisTcpIntegrationTest {
+
+    private TcpServerRunner runner;
+    private int port;
+
+    @BeforeEach
+    void startTcpServer() throws Exception {
+        port = findAvailablePort();
+
+        // In-memory mode: tests cannot modify the real persistence dump.
+        RedisStore store = new RedisStore();
+
+        runner = new TcpServerRunner(store, port);
+        runner.run(new DefaultApplicationArguments());
+
+        assertTrue(
+            awaitRunning(),
+            "TCP listener did not start"
+        );
+    }
+
+    @AfterEach
+    void stopTcpServer() {
+        if (runner != null) {
+            runner.shutdown();
+        }
+    }
+
+    @Test
+    void shouldExecutePingSetAndGetOverOneConnection() throws Exception {
+
+        try (Socket socket = connect()) {
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+
+            writeCommand(output, "PING");
+            assertEquals("PONG", readResponse(input));
+
+            writeCommand(output, "SET", "city", "Hyderabad");
+            assertEquals("OK", readResponse(input));
+
+            writeCommand(output, "GET", "city");
+            assertEquals("Hyderabad", readResponse(input));
+        }
+    }
+
+    @Test
+    void shouldProcessPipelinedCommandsInOrder() throws Exception {
+
+        try (Socket socket = connect()) {
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+
+            ByteArrayOutputStream pipeline = new ByteArrayOutputStream();
+
+            appendCommand(pipeline, "SET", "pipeline_key", "RedisX");
+            appendCommand(pipeline, "GET", "pipeline_key");
+            appendCommand(pipeline, "PING");
+
+            // Send all three requests together.
+            output.write(pipeline.toByteArray());
+            output.flush();
+
+            assertEquals("OK", readResponse(input));
+            assertEquals("RedisX", readResponse(input));
+            assertEquals("PONG", readResponse(input));
+        }
+    }
+
+    @Test
+    void shouldReturnNullBulkValuesForMissingMgetKeys() throws Exception {
+
+        try (Socket socket = connect()) {
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+
+            writeCommand(output, "SET", "mget_one", "Java");
+            assertEquals("OK", readResponse(input));
+
+            writeCommand(output, "SET", "mget_three", "RedisX");
+            assertEquals("OK", readResponse(input));
+
+            writeCommand(
+                output,
+                "MGET",
+                "mget_one",
+                "mget_missing",
+                "mget_three"
+            );
+
+            Object response = readResponse(input);
+
+            assertEquals(
+                Arrays.asList("Java", null, "RedisX"),
+                response
+            );
+        }
+    }
+
+    @Test
+    void shouldShareDataBetweenIndependentClientConnections()
+        throws Exception {
+
+        try (Socket firstClient = connect()) {
+            writeCommand(
+                firstClient.getOutputStream(),
+                "SET",
+                "shared_key",
+                "shared_value"
+            );
+
+            assertEquals(
+                "OK",
+                readResponse(firstClient.getInputStream())
+            );
+        }
+
+        try (Socket secondClient = connect()) {
+            writeCommand(
+                secondClient.getOutputStream(),
+                "GET",
+                "shared_key"
+            );
+
+            assertEquals(
+                "shared_value",
+                readResponse(secondClient.getInputStream())
+            );
+        }
+    }
+
+    @Test
+    void malformedClientRequestShouldNotStopTcpListener()
+        throws Exception {
+
+        try (Socket malformedClient = connect()) {
+            malformedClient.setSoTimeout(3000);
+
+            OutputStream output = malformedClient.getOutputStream();
+
+            // RESP2 commands must be arrays of bulk strings.
+            output.write(
+                "PING\r\n".getBytes(StandardCharsets.UTF_8)
+            );
+            output.flush();
+
+            assertEquals(
+                -1,
+                malformedClient.getInputStream().read(),
+                "Malformed connection should be closed"
+            );
+        }
+
+        assertEquals(ListenerState.RUNNING, runner.getState());
+
+        // A new client must still be able to use the server.
+        try (Socket healthyClient = connect()) {
+            writeCommand(healthyClient.getOutputStream(), "PING");
+
+            assertEquals(
+                "PONG",
+                readResponse(healthyClient.getInputStream())
+            );
+        }
+    }
+
+    @Test
+    void oversizedArrayRequestShouldCloseOnlyThatConnection()
+        throws Exception {
+
+        try (Socket oversizedClient = connect()) {
+            oversizedClient.setSoTimeout(3000);
+
+            oversizedClient.getOutputStream().write(
+                "*1025\r\n".getBytes(StandardCharsets.UTF_8)
+            );
+            oversizedClient.getOutputStream().flush();
+
+            assertEquals(
+                -1,
+                oversizedClient.getInputStream().read(),
+                "Oversized request should cause client disconnection"
+            );
+        }
+
+        assertEquals(ListenerState.RUNNING, runner.getState());
+
+        try (Socket healthyClient = connect()) {
+            writeCommand(healthyClient.getOutputStream(), "PING");
+
+            assertEquals(
+                "PONG",
+                readResponse(healthyClient.getInputStream())
+            );
+        }
+    }
+
+    @Test
+    void shouldHandleMultipleConcurrentClients() throws Exception {
+
+        int clientCount = 8;
+
+        ExecutorService executor =
+            Executors.newFixedThreadPool(clientCount);
+
+        try {
+            List<Callable<Boolean>> tasks = new ArrayList<>();
+
+            for (int i = 0; i < clientCount; i++) {
+                final int clientNumber = i;
+
+                tasks.add(() -> {
+                    String key = "concurrent_key_" + clientNumber;
+                    String value = "value_" + clientNumber;
+
+                    try (Socket socket = connect()) {
+                        InputStream input = socket.getInputStream();
+                        OutputStream output = socket.getOutputStream();
+
+                        writeCommand(output, "SET", key, value);
+
+                        if (!"OK".equals(readResponse(input))) {
+                            return false;
+                        }
+
+                        writeCommand(output, "GET", key);
+
+                        return value.equals(readResponse(input));
+                    }
+                });
+            }
+
+            List<Future<Boolean>> results = executor.invokeAll(tasks);
+
+            for (Future<Boolean> result : results) {
+                assertTrue(
+                    result.get(),
+                    "A concurrent client failed"
+                );
+            }
+
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertEquals(ListenerState.RUNNING, runner.getState());
+    }
+
+
+    @Test
+    void shouldExecuteMultiExecTransactionOverTcpConnection() throws Exception {
+        try (Socket socket = connect()) {
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+
+            writeCommand(output, "MULTI");
+            assertEquals("OK", readResponse(input));
+
+            writeCommand(output, "SET", "transaction_city", "Hyderabad");
+            assertEquals("QUEUED", readResponse(input));
+
+            writeCommand(output, "GET", "transaction_city");
+            assertEquals("QUEUED", readResponse(input));
+
+            writeCommand(output, "EXEC");
+            assertEquals(
+                Arrays.asList("OK", "Hyderabad"),
+                readResponse(input)
+            );
+        }
+    }
+
+    @Test
+    void shouldDiscardQueuedCommandsOverTcp() throws Exception {
+        try (Socket socket = connect()) {
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+
+            writeCommand(output, "MULTI");
+            assertEquals("OK", readResponse(input));
+
+            writeCommand(output, "SET", "discarded_tcp", "value");
+            assertEquals("QUEUED", readResponse(input));
+
+            writeCommand(output, "DISCARD");
+            assertEquals("OK", readResponse(input));
+
+            writeCommand(output, "GET", "discarded_tcp");
+            assertNull(readResponse(input));
+        }
+    }
+
+    @Test
+    void transactionQueueShouldBeIsolatedPerTcpConnection() throws Exception {
+        try (Socket first = connect(); Socket second = connect()) {
+            writeCommand(first.getOutputStream(), "MULTI");
+            assertEquals("OK", readResponse(first.getInputStream()));
+
+            writeCommand(first.getOutputStream(), "SET", "connection_scope", "value");
+            assertEquals("QUEUED", readResponse(first.getInputStream()));
+
+            writeCommand(second.getOutputStream(), "GET", "connection_scope");
+            assertNull(readResponse(second.getInputStream()));
+
+            writeCommand(first.getOutputStream(), "EXEC");
+            assertEquals(Arrays.asList("OK"), readResponse(first.getInputStream()));
+
+            writeCommand(second.getOutputStream(), "GET", "connection_scope");
+            assertEquals("value", readResponse(second.getInputStream()));
+        }
+    }
+
+
+    @Test
+    void watchedKeyChangedByAnotherClientShouldAbortExec() throws Exception {
+        try (Socket watcher = connect(); Socket writer = connect()) {
+            InputStream watcherInput = watcher.getInputStream();
+            OutputStream watcherOutput = watcher.getOutputStream();
+
+            writeCommand(writer.getOutputStream(), "SET", "watched_city", "Pune");
+            assertEquals("OK", readResponse(writer.getInputStream()));
+
+            writeCommand(watcherOutput, "WATCH", "watched_city");
+            assertEquals("OK", readResponse(watcherInput));
+
+            writeCommand(watcherOutput, "MULTI");
+            assertEquals("OK", readResponse(watcherInput));
+            writeCommand(watcherOutput, "SET", "transaction_result", "should-not-run");
+            assertEquals("QUEUED", readResponse(watcherInput));
+
+            writeCommand(writer.getOutputStream(), "SET", "watched_city", "Hyderabad");
+            assertEquals("OK", readResponse(writer.getInputStream()));
+
+            writeCommand(watcherOutput, "EXEC");
+            assertNull(readResponse(watcherInput));
+
+            writeCommand(writer.getOutputStream(), "GET", "transaction_result");
+            assertNull(readResponse(writer.getInputStream()));
+        }
+    }
+
+    @Test
+    void watchedKeyUnchangedShouldAllowExec() throws Exception {
+        try (Socket socket = connect()) {
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+
+            writeCommand(output, "WATCH", "stable_key");
+            assertEquals("OK", readResponse(input));
+            writeCommand(output, "MULTI");
+            assertEquals("OK", readResponse(input));
+            writeCommand(output, "SET", "stable_result", "committed");
+            assertEquals("QUEUED", readResponse(input));
+            writeCommand(output, "EXEC");
+            assertEquals(Arrays.asList("OK"), readResponse(input));
+        }
+    }
+
+    @Test
+    void expiredWatchedKeyShouldAbortExec() throws Exception {
+        try (Socket socket = connect()) {
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+
+            writeCommand(output, "SET", "short_lived_watch", "value", "EX", "1");
+            assertEquals("OK", readResponse(input));
+            writeCommand(output, "WATCH", "short_lived_watch");
+            assertEquals("OK", readResponse(input));
+            writeCommand(output, "MULTI");
+            assertEquals("OK", readResponse(input));
+            writeCommand(output, "SET", "expiry_result", "should-not-run");
+            assertEquals("QUEUED", readResponse(input));
+
+            Thread.sleep(1200);
+
+            writeCommand(output, "EXEC");
+            assertNull(readResponse(input));
+            writeCommand(output, "GET", "expiry_result");
+            assertNull(readResponse(input));
+        }
+    }
+
+    @Test
+    void unwatchShouldAllowExecAfterKeyChanges() throws Exception {
+        try (Socket watcher = connect(); Socket writer = connect()) {
+            InputStream input = watcher.getInputStream();
+            OutputStream output = watcher.getOutputStream();
+
+            writeCommand(output, "WATCH", "unwatched_key");
+            assertEquals("OK", readResponse(input));
+            writeCommand(output, "UNWATCH");
+            assertEquals("OK", readResponse(input));
+
+            writeCommand(writer.getOutputStream(), "SET", "unwatched_key", "changed");
+            assertEquals("OK", readResponse(writer.getInputStream()));
+
+            writeCommand(output, "MULTI");
+            assertEquals("OK", readResponse(input));
+            writeCommand(output, "SET", "unwatch_result", "committed");
+            assertEquals("QUEUED", readResponse(input));
+            writeCommand(output, "EXEC");
+            assertEquals(Arrays.asList("OK"), readResponse(input));
+        }
+    }
+
+    @Test
+    void shouldDeliverPublishedMessageToSubscriberOverAnotherConnection() throws Exception {
+        try (Socket subscriber = connect(); Socket publisher = connect()) {
+            InputStream subscriberInput = subscriber.getInputStream();
+            OutputStream subscriberOutput = subscriber.getOutputStream();
+
+            writeCommand(subscriberOutput, "SUBSCRIBE", "announcements");
+            assertEquals(Arrays.asList("subscribe", "announcements", 1L),
+                readResponse(subscriberInput));
+
+            writeCommand(publisher.getOutputStream(), "PUBLISH", "announcements", "RedisX is running");
+            assertEquals(1L, readResponse(publisher.getInputStream()));
+
+            assertEquals(Arrays.asList("message", "announcements", "RedisX is running"),
+                readResponse(subscriberInput));
+        }
+    }
+
+    @Test
+    void shouldSupportMultipleSubscribersAndUnsubscribe() throws Exception {
+        try (Socket first = connect(); Socket second = connect(); Socket publisher = connect()) {
+            writeCommand(first.getOutputStream(), "SUBSCRIBE", "updates");
+            assertEquals(Arrays.asList("subscribe", "updates", 1L), readResponse(first.getInputStream()));
+
+            writeCommand(second.getOutputStream(), "SUBSCRIBE", "updates");
+            assertEquals(Arrays.asList("subscribe", "updates", 1L), readResponse(second.getInputStream()));
+
+            writeCommand(publisher.getOutputStream(), "PUBLISH", "updates", "v1");
+            assertEquals(2L, readResponse(publisher.getInputStream()));
+            assertEquals(Arrays.asList("message", "updates", "v1"), readResponse(first.getInputStream()));
+            assertEquals(Arrays.asList("message", "updates", "v1"), readResponse(second.getInputStream()));
+
+            writeCommand(first.getOutputStream(), "UNSUBSCRIBE", "updates");
+            assertEquals(Arrays.asList("unsubscribe", "updates", 0L), readResponse(first.getInputStream()));
+
+            writeCommand(publisher.getOutputStream(), "PUBLISH", "updates", "v2");
+            assertEquals(1L, readResponse(publisher.getInputStream()));
+            assertEquals(Arrays.asList("message", "updates", "v2"), readResponse(second.getInputStream()));
+        }
+    }
+
+    @Test
+    void unsubscribeWithoutChannelsShouldRemoveAllSubscriptions() throws Exception {
+        try (Socket subscriber = connect()) {
+            InputStream input = subscriber.getInputStream();
+            OutputStream output = subscriber.getOutputStream();
+
+            writeCommand(output, "SUBSCRIBE", "channel-a", "channel-b");
+            assertEquals(Arrays.asList("subscribe", "channel-a", 1L), readResponse(input));
+            assertEquals(Arrays.asList("subscribe", "channel-b", 2L), readResponse(input));
+
+            writeCommand(output, "UNSUBSCRIBE");
+            assertEquals(Arrays.asList("unsubscribe", "channel-a", 1L), readResponse(input));
+            assertEquals(Arrays.asList("unsubscribe", "channel-b", 0L), readResponse(input));
+        }
+    }
+
+    private Socket connect() throws IOException {
+        Socket socket = new Socket("127.0.0.1", port);
+        socket.setSoTimeout(5000);
+        return socket;
+    }
+
+    private int findAvailablePort() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        }
+    }
+
+    private boolean awaitRunning() throws InterruptedException {
+
+        long deadline = System.nanoTime()
+            + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+
+        while (System.nanoTime() < deadline) {
+            if (runner.getState() == ListenerState.RUNNING) {
+                return true;
+            }
+
+            if (runner.getState() == ListenerState.FAILED
+                || runner.getState() == ListenerState.STOPPED) {
+                return false;
+            }
+
+            Thread.sleep(25);
+        }
+
+        return runner.getState() == ListenerState.RUNNING;
+    }
+
+    private void writeCommand(
+        OutputStream output,
+        String... arguments
+    ) throws IOException {
+
+        ByteArrayOutputStream request = new ByteArrayOutputStream();
+        appendCommand(request, arguments);
+
+        output.write(request.toByteArray());
+        output.flush();
+    }
+
+    private void appendCommand(
+        ByteArrayOutputStream output,
+        String... arguments
+    ) throws IOException {
+
+        output.write(
+            ("*" + arguments.length + "\r\n")
+                .getBytes(StandardCharsets.UTF_8)
+        );
+
+        for (String argument : arguments) {
+            byte[] bytes = argument.getBytes(StandardCharsets.UTF_8);
+
+            output.write(
+                ("$" + bytes.length + "\r\n")
+                    .getBytes(StandardCharsets.UTF_8)
+            );
+
+            output.write(bytes);
+            output.write("\r\n".getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private Object readResponse(InputStream input) throws IOException {
+
+        String header = readLine(input);
+
+        if (header == null || header.isEmpty()) {
+            throw new EOFException("TCP connection closed unexpectedly");
+        }
+
+        char type = header.charAt(0);
+        String payload = header.substring(1);
+
+        return switch (type) {
+            case '+' -> payload;
+            case '-' -> throw new AssertionError(
+                "Redis returned an error: " + payload
+            );
+            case ':' -> Long.parseLong(payload);
+            case '$' -> readBulkString(input, Integer.parseInt(payload));
+            case '*' -> readArray(input, Integer.parseInt(payload));
+            default -> throw new IOException(
+                "Unknown RESP response type: " + type
+            );
+        };
+    }
+
+    private Object readBulkString(
+        InputStream input,
+        int length
+    ) throws IOException {
+
+        if (length == -1) {
+            return null;
+        }
+
+        if (length < -1) {
+            throw new IOException("Invalid bulk string length");
+        }
+
+        byte[] bytes = input.readNBytes(length);
+
+        if (bytes.length != length) {
+            throw new EOFException("Incomplete bulk string");
+        }
+
+        expectCrlf(input);
+
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    private List<Object> readArray(
+        InputStream input,
+        int length
+    ) throws IOException {
+
+        if (length == -1) {
+            return null;
+        }
+
+        if (length < -1) {
+            throw new IOException("Invalid array length");
+        }
+
+        List<Object> values = new ArrayList<>(length);
+
+        for (int i = 0; i < length; i++) {
+            values.add(readResponse(input));
+        }
+
+        return values;
+    }
+
+    private String readLine(InputStream input) throws IOException {
+
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+
+        while (true) {
+            int value = input.read();
+
+            if (value == -1) {
+                if (line.size() == 0) {
+                    return null;
+                }
+
+                throw new EOFException("Incomplete RESP line");
+            }
+
+            if (value == '\r') {
+                int next = input.read();
+
+                if (next != '\n') {
+                    throw new IOException("Invalid RESP line terminator");
+                }
+
+                return line.toString(StandardCharsets.UTF_8);
+            }
+
+            if (value == '\n') {
+                throw new IOException("Invalid RESP line terminator");
+            }
+
+            line.write(value);
+        }
+    }
+
+    private void expectCrlf(InputStream input) throws IOException {
+
+        int carriageReturn = input.read();
+        int lineFeed = input.read();
+
+        if (carriageReturn != '\r' || lineFeed != '\n') {
+            throw new IOException("Invalid bulk string terminator");
+        }
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/api/TcpServerRunnerLifecycleTest.java
+==========================================================================================
+
+
+package com.shantanu.redis.api;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.time.Duration;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.DefaultApplicationArguments;
+
+import com.shantanu.redis.RedisStore;
+import com.shantanu.redis.api.TcpServerRunner.ListenerState;
+
+class TcpServerRunnerLifecycleTest {
+
+    @Test
+    void listenerShouldStartAcceptConnectionsAndStop() throws Exception {
+
+        int port = findAvailablePort();
+
+        TcpServerRunner runner =
+            new TcpServerRunner(mock(RedisStore.class), port);
+
+        try {
+            runner.run(new DefaultApplicationArguments());
+
+            assertTrue(
+                awaitState(runner, ListenerState.RUNNING, Duration.ofSeconds(5)),
+                "TCP listener did not start"
+            );
+
+            assertEquals(port, runner.getPort());
+            assertTrue(runner.isRunning());
+
+            try (Socket client = new Socket("127.0.0.1", port)) {
+                assertTrue(client.isConnected());
+            }
+
+        } finally {
+            runner.shutdown();
+        }
+
+        assertTrue(
+            awaitState(runner, ListenerState.STOPPED, Duration.ofSeconds(5)),
+            "TCP listener did not stop"
+        );
+
+        assertTrue(
+            awaitPortAvailable(port, Duration.ofSeconds(5)),
+            "TCP port was not released after shutdown"
+        );
+    }
+
+    @Test
+    void listenerShouldReportFailureWhenPortIsAlreadyOccupied()
+        throws Exception {
+
+        int port = findAvailablePort();
+
+        try (ServerSocket occupiedSocket = new ServerSocket(port)) {
+
+            TcpServerRunner runner =
+                new TcpServerRunner(mock(RedisStore.class), port);
+
+            try {
+                runner.run(new DefaultApplicationArguments());
+
+                assertTrue(
+                    awaitState(
+                        runner,
+                        ListenerState.FAILED,
+                        Duration.ofSeconds(5)
+                    ),
+                    "Listener did not report port conflict"
+                );
+
+                assertEquals(false, runner.isRunning());
+                assertNotNull(runner.getFailureReason());
+
+            } finally {
+                runner.shutdown();
+            }
+        }
+    }
+
+    private int findAvailablePort() throws IOException {
+
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        }
+    }
+
+    private boolean awaitState(
+        TcpServerRunner runner,
+        ListenerState expected,
+        Duration timeout
+    ) throws InterruptedException {
+
+        long deadline = System.nanoTime() + timeout.toNanos();
+
+        while (System.nanoTime() < deadline) {
+
+            if (runner.getState() == expected) {
+                return true;
+            }
+
+            Thread.sleep(25);
+        }
+
+        return runner.getState() == expected;
+    }
+
+    private boolean awaitPortAvailable(
+        int port,
+        Duration timeout
+    ) throws InterruptedException {
+
+        long deadline = System.nanoTime() + timeout.toNanos();
+
+        while (System.nanoTime() < deadline) {
+
+            try (ServerSocket socket = new ServerSocket(port)) {
+                return true;
+            } catch (IOException ignored) {
+                Thread.sleep(25);
+            }
+        }
+
+        return false;
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/command/CommandExecutorTest.java
+==========================================================================================
+
+package com.shantanu.redis.command;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import com.shantanu.redis.RedisStore;
+
+class CommandExecutorTest {
+
+    private CommandExecutor executor;
+
+    @BeforeEach
+    void setUp() {
+        RedisStore store = new RedisStore();
+        executor = new CommandExecutor(store);
+    }
+
+    // -------------------- STRING COMMAND TESTS --------------------
+
+    @Test
+    void testGetSet() {
+        assertEquals(
+            "$-1\r\n",
+            executor.execute(new String[]{"GETSET", "city", "Hyderabad"})
+        );
+
+        assertEquals(
+            "$9\r\nHyderabad\r\n",
+            executor.execute(new String[]{"GET", "city"})
+        );
+
+        assertEquals(
+            "$9\r\nHyderabad\r\n",
+            executor.execute(new String[]{"GETSET", "city", "Mumbai"})
+        );
+
+        assertEquals(
+            "$6\r\nMumbai\r\n",
+            executor.execute(new String[]{"GET", "city"})
+        );
+    }
+
+    @Test
+    void testMultiSetAndMultiGet() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{
+                "MSET",
+                "name", "Shantanu",
+                "city", "Hyderabad",
+                "language", "Java"
+            })
+        );
+
+        assertEquals(
+            "*3\r\n"
+                + "$8\r\nShantanu\r\n"
+                + "$9\r\nHyderabad\r\n"
+                + "$4\r\nJava\r\n",
+            executor.execute(new String[]{
+                "MGET", "name", "city", "language"
+            })
+        );
+    }
+
+    @Test
+    void testTypeAndStrlen() {
+        executor.execute(new String[]{"SET", "name", "Shantanu"});
+
+        assertEquals(
+            "+string\r\n",
+            executor.execute(new String[]{"TYPE", "name"})
+        );
+
+        assertEquals(
+            ":8\r\n",
+            executor.execute(new String[]{"STRLEN", "name"})
+        );
+
+        assertEquals(
+            "+none\r\n",
+            executor.execute(new String[]{"TYPE", "missing"})
+        );
+
+        assertEquals(
+            ":0\r\n",
+            executor.execute(new String[]{"STRLEN", "missing"})
+        );
+    }
+
+    @Test
+    void testAppend() {
+        executor.execute(new String[]{"SET", "message", "Hello"});
+
+        assertEquals(
+            ":11\r\n",
+            executor.execute(new String[]{
+                "APPEND", "message", " World"
+            })
+        );
+
+        assertEquals(
+            "$11\r\nHello World\r\n",
+            executor.execute(new String[]{"GET", "message"})
+        );
+    }
+
+    @Test
+    void testIncrementAndDecrement() {
+        assertEquals(
+            ":1\r\n",
+            executor.execute(new String[]{"INCR", "counter"})
+        );
+
+        assertEquals(
+            ":2\r\n",
+            executor.execute(new String[]{"INCR", "counter"})
+        );
+
+        assertEquals(
+            ":1\r\n",
+            executor.execute(new String[]{"DECR", "counter"})
+        );
+
+        assertEquals(
+            "$1\r\n1\r\n",
+            executor.execute(new String[]{"GET", "counter"})
+        );
+    }
+
+    // -------------------- KEY COMMAND TESTS --------------------
+
+    @Test
+    void testRename() {
+        executor.execute(new String[]{"SET", "oldkey", "RedisX"});
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{
+                "RENAME", "oldkey", "newkey"
+            })
+        );
+
+        assertEquals(
+            "$-1\r\n",
+            executor.execute(new String[]{"GET", "oldkey"})
+        );
+
+        assertEquals(
+            "$6\r\nRedisX\r\n",
+            executor.execute(new String[]{"GET", "newkey"})
+        );
+    }
+
+    @Test
+    void testRenameNx() {
+        executor.execute(new String[]{"SET", "source", "One"});
+        executor.execute(new String[]{"SET", "destination", "Two"});
+
+        assertEquals(
+            ":0\r\n",
+            executor.execute(new String[]{
+                "RENAMENX", "source", "destination"
+            })
+        );
+
+        assertEquals(
+            "$3\r\nOne\r\n",
+            executor.execute(new String[]{"GET", "source"})
+        );
+
+        assertEquals(
+            "$3\r\nTwo\r\n",
+            executor.execute(new String[]{"GET", "destination"})
+        );
+    }
+
+    @Test
+    void testKeys() {
+        executor.execute(new String[]{"SET", "user:1", "A"});
+        executor.execute(new String[]{"SET", "user:2", "B"});
+        executor.execute(new String[]{"SET", "product:1", "C"});
+
+        assertEquals(
+            "*2\r\n"
+                + "$6\r\nuser:1\r\n"
+                + "$6\r\nuser:2\r\n",
+            executor.execute(new String[]{"KEYS", "user:*"})
+        );
+    }
+
+    // -------------------- LIST COMMAND TEST --------------------
+
+    @Test
+    void testListLength() {
+        executor.execute(new String[]{
+            "RPUSH", "fruits", "Apple", "Banana"
+        });
+
+        assertEquals(
+            ":2\r\n",
+            executor.execute(new String[]{"LLEN", "fruits"})
+        );
+
+        assertEquals(
+            ":0\r\n",
+            executor.execute(new String[]{"LLEN", "missing"})
+        );
+    }
+}
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/command/CommandParserTest.java
+==========================================================================================
+
+
+package com.shantanu.redis.command;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+public class CommandParserTest {
+
+    private CommandParser commandParser;
+
+    @BeforeEach
+    void setUp() {
+        commandParser = new CommandParser();
+    }
+
+    @Test
+    void shouldParsePingCommand() {
+        String[] result = commandParser.parse("PING");
+
+        assertArrayEquals(
+            new String[]{"PING"},
+            result
+        );
+    }
+
+    @Test
+    void shouldParseSetCommand() {
+        String[] result = commandParser.parse("SET name Shantanu");
+
+        assertArrayEquals(
+            new String[]{"SET", "name", "Shantanu"},
+            result
+        );
+    }
+
+    @Test
+    void shouldHandleValueWithSpaces() {
+        String[] result = commandParser.parse(
+            "SET city Hyderabad Telangana"
+        );
+
+        assertArrayEquals(
+            new String[]{"SET", "city", "Hyderabad Telangana"},
+            result
+        );
+    }
+
+    @Test
+    void shouldIgnoreExtraSpaces() {
+        String[] result = commandParser.parse(
+            "   SET    name    Shantanu   "
+        );
+
+        assertArrayEquals(
+            new String[]{"SET", "name", "Shantanu"},
+            result
+        );
+    }
+
+    @Test
+    void shouldReturnEmptyArrayForEmptyCommand() {
+        String[] result = commandParser.parse("");
+
+        assertArrayEquals(new String[0], result);
+    }
+
+    @Test
+    void shouldReturnEmptyArrayForNullCommand() {
+        String[] result = commandParser.parse(null);
+
+        assertArrayEquals(new String[0], result);
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/command/CoreStringCommandTest.java
+==========================================================================================
+
+
+package com.shantanu.redis.command;
+
+import com.shantanu.redis.RedisStore;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class CoreStringCommandTest {
+
+    private CommandExecutor executor;
+
+    @BeforeEach
+    void setUp() {
+        executor = new CommandExecutor(new RedisStore());
+    }
+
+    @Test
+    void typeReturnsCorrectTypeAndNoneForMissingKey() {
+        executor.execute(new String[]{"SET", "name", "Shantanu"});
+
+        assertEquals("+string\r\n",
+            executor.execute(new String[]{"TYPE", "name"}));
+
+        assertEquals("+none\r\n",
+            executor.execute(new String[]{"TYPE", "missing"}));
+    }
+
+    @Test
+    void strlenReturnsUtf8ByteLengthAndZeroForMissingKey() {
+        executor.execute(new String[]{"SET", "city", "Hyderabad"});
+
+        assertEquals(":9\r\n",
+            executor.execute(new String[]{"STRLEN", "city"}));
+
+        assertEquals(":0\r\n",
+            executor.execute(new String[]{"STRLEN", "missing"}));
+
+        executor.execute(new String[]{"SET", "unicode", "é"});
+
+        assertEquals(":2\r\n",
+            executor.execute(new String[]{"STRLEN", "unicode"}));
+    }
+
+    @Test
+    void appendUpdatesExistingValueAndCreatesMissingKey() {
+        executor.execute(new String[]{"SET", "city", "Hyd"});
+
+        assertEquals(":9\r\n",
+            executor.execute(new String[]{"APPEND", "city", "erabad"}));
+
+        assertEquals("$9\r\nHyderabad\r\n",
+            executor.execute(new String[]{"GET", "city"}));
+
+        assertEquals(":5\r\n",
+            executor.execute(new String[]{"APPEND", "newkey", "Hello"}));
+
+        assertEquals("$5\r\nHello\r\n",
+            executor.execute(new String[]{"GET", "newkey"}));
+    }
+
+    @Test
+    void incrementAndDecrementWorkForExistingAndMissingKeys() {
+        assertEquals(":1\r\n",
+            executor.execute(new String[]{"INCR", "counter"}));
+
+        assertEquals(":2\r\n",
+            executor.execute(new String[]{"INCR", "counter"}));
+
+        assertEquals(":1\r\n",
+            executor.execute(new String[]{"DECR", "counter"}));
+
+        assertEquals("$1\r\n1\r\n",
+            executor.execute(new String[]{"GET", "counter"}));
+
+        assertEquals(":-1\r\n",
+            executor.execute(new String[]{"DECR", "negative"}));
+    }
+
+    @Test
+    void integerCommandsRejectInvalidValuesAndOverflow() {
+        executor.execute(new String[]{"SET", "invalid", "hello"});
+
+        assertTrue(executor.execute(
+            new String[]{"INCR", "invalid"}).startsWith("-ERR "));
+
+        executor.execute(new String[]{
+            "SET", "maximum", "9223372036854775807"
+        });
+
+        assertTrue(executor.execute(
+            new String[]{"INCR", "maximum"}).startsWith("-ERR "));
+
+        executor.execute(new String[]{
+            "SET", "minimum", "-9223372036854775808"
+        });
+
+        assertTrue(executor.execute(
+            new String[]{"DECR", "minimum"}).startsWith("-ERR "));
+    }
+
+    @Test
+    void failedIntegerOperationsDoNotModifyStoredValues() {
+
+        executor.execute(new String[]{"SET", "invalid", "hello"});
+
+        executor.execute(new String[]{
+            "SET", "maximum", "9223372036854775807"
+        });
+
+        executor.execute(new String[]{
+            "SET", "minimum", "-9223372036854775808"
+        });
+
+        // Invalid integer must not change the original value
+        assertTrue(executor.execute(
+            new String[]{"INCR", "invalid"}
+        ).startsWith("-ERR "));
+
+        assertEquals("$5\r\nhello\r\n",
+            executor.execute(new String[]{"GET", "invalid"}));
+
+        // INCR overflow must not change Long.MAX_VALUE
+        assertTrue(executor.execute(
+            new String[]{"INCR", "maximum"}
+        ).startsWith("-ERR "));
+
+        assertEquals("$19\r\n9223372036854775807\r\n",
+            executor.execute(new String[]{"GET", "maximum"}));
+
+        // DECR underflow must not change Long.MIN_VALUE
+        assertTrue(executor.execute(
+            new String[]{"DECR", "minimum"}
+        ).startsWith("-ERR "));
+
+        assertEquals("$20\r\n-9223372036854775808\r\n",
+            executor.execute(new String[]{"GET", "minimum"}));
+    }
+
+    @Test
+    void stringCommandsRejectWrongTypes() {
+        executor.execute(new String[]{"RPUSH", "items", "Java"});
+
+        assertTrue(executor.execute(
+            new String[]{"STRLEN", "items"}).startsWith("-ERR "));
+
+        assertTrue(executor.execute(
+            new String[]{"APPEND", "items", "Redis"}).startsWith("-ERR "));
+
+        assertTrue(executor.execute(
+            new String[]{"INCR", "items"}).startsWith("-ERR "));
+    }
+
+    @Test
+    void commandsValidateArgumentCounts() {
+        assertTrue(executor.execute(
+            new String[]{"TYPE"}).startsWith("-ERR "));
+
+        assertTrue(executor.execute(
+            new String[]{"STRLEN"}).startsWith("-ERR "));
+
+        assertTrue(executor.execute(
+            new String[]{"APPEND", "key"}).startsWith("-ERR "));
+
+        assertTrue(executor.execute(
+            new String[]{"INCR", "key", "extra"}).startsWith("-ERR "));
+
+        assertTrue(executor.execute(
+            new String[]{"DECR", "key", "extra"}).startsWith("-ERR "));
+    }
+
+    @Test
+    void appendIncrementAndDecrementPreserveExistingTTL() {
+
+        // APPEND must preserve TTL
+        executor.execute(
+            new String[]{"SET", "append_ttl", "Hello", "EX", "60"}
+        );
+
+        executor.execute(
+            new String[]{"APPEND", "append_ttl", " World"}
+        );
+
+        long appendTtl = getTtl("append_ttl");
+
+        assertTrue(
+            appendTtl > 0 && appendTtl <= 60,
+            "APPEND should preserve the existing TTL"
+        );
+
+        // INCR must preserve TTL
+        executor.execute(
+            new String[]{"SET", "incr_ttl", "10", "EX", "60"}
+        );
+
+        executor.execute(
+            new String[]{"INCR", "incr_ttl"}
+        );
+
+        long incrTtl = getTtl("incr_ttl");
+
+        assertTrue(
+            incrTtl > 0 && incrTtl <= 60,
+            "INCR should preserve the existing TTL"
+        );
+
+        // DECR must preserve TTL
+        executor.execute(
+            new String[]{"SET", "decr_ttl", "10", "EX", "60"}
+        );
+
+        executor.execute(
+            new String[]{"DECR", "decr_ttl"}
+        );
+
+        long decrTtl = getTtl("decr_ttl");
+
+        assertTrue(
+            decrTtl > 0 && decrTtl <= 60,
+            "DECR should preserve the existing TTL"
+        );
+    }
+
+    private long getTtl(String key) {
+        String response = executor.execute(
+            new String[]{"TTL", key}
+        );
+
+        return Long.parseLong(
+            response.substring(1).trim()
+        );
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/command/ExtendedCommandExecutorTest.java
+==========================================================================================
+
+
+package com.shantanu.redis.command;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import org.junit.jupiter.api.Test;
+
+import com.shantanu.redis.RedisStore;
+
+class ExtendedCommandExecutorTest {
+
+    private final RedisStore store = new RedisStore();
+    private final CommandExecutor e = new CommandExecutor(store);
+
+    // ---------------- LIST TESTS ----------------
+
+    @Test
+    void supportsLists() {
+        assertEquals(
+                ":2\r\n",
+                e.execute(new String[]{"RPUSH", "q", "a", "b"})
+        );
+
+        assertEquals(
+                "*2\r\n$1\r\na\r\n$1\r\nb\r\n",
+                e.execute(new String[]{"LRANGE", "q", "0", "-1"})
+        );
+    }
+
+    // ---------------- HASH TESTS ----------------
+
+    @Test
+    void supportsHashes() {
+        assertEquals(
+                ":1\r\n",
+                e.execute(new String[]{"HSET", "h", "name", "Ada"})
+        );
+
+        assertEquals(
+                "$3\r\nAda\r\n",
+                e.execute(new String[]{"HGET", "h", "name"})
+        );
+    }
+
+    // ---------------- SET TESTS ----------------
+
+    @Test
+    void supportsSets() {
+        assertEquals(
+                ":2\r\n",
+                e.execute(new String[]{"SADD", "s", "a", "b", "a"})
+        );
+
+        assertEquals(
+                ":1\r\n",
+                e.execute(new String[]{"SREM", "s", "a"})
+        );
+    }
+
+    @Test
+    void scardReturnsCorrectMemberCount() {
+        e.execute(new String[]{"SADD", "scard1", "Java", "Python", "React"});
+        assertEquals(":3\r\n", e.execute(new String[]{"SCARD", "scard1"}));
+    }
+
+    @Test
+    void scardReturnsZeroForMissingKey() {
+        assertEquals(":0\r\n", e.execute(new String[]{"SCARD", "missingScard"}));
+    }
+
+    @Test
+    void scardDoesNotCountDuplicateMembers() {
+        e.execute(new String[]{"SADD", "scard2", "Java", "Python"});
+        e.execute(new String[]{"SADD", "scard2", "Java"});
+        assertEquals(":2\r\n", e.execute(new String[]{"SCARD", "scard2"}));
+    }
+
+    @Test
+    void scardReflectsRemovedMembers() {
+        e.execute(new String[]{"SADD", "scard3", "Java", "Python", "React"});
+        e.execute(new String[]{"SREM", "scard3", "Python"});
+        assertEquals(":2\r\n", e.execute(new String[]{"SCARD", "scard3"}));
+    }
+
+    @Test
+    void scardRejectsWrongDataType() {
+        e.execute(new String[]{"SET", "scardString", "hello"});
+        assertTrue(e.execute(new String[]{"SCARD", "scardString"}).startsWith("-"));
+    }
+
+    @Test
+    void scardRejectsWrongNumberOfArguments() {
+        assertTrue(e.execute(new String[]{"SCARD"}).startsWith("-"));
+        assertTrue(e.execute(new String[]{"SCARD", "s", "extra"}).startsWith("-"));
+    }
+
+    // ---------------- SORTED SET TESTS ----------------
+
+    @Test
+    void supportsSortedSets() {
+        assertEquals(
+                ":2\r\n",
+                e.execute(new String[]{"ZADD", "z", "2", "b", "1", "a"})
+        );
+
+        assertEquals(
+                "*2\r\n$1\r\na\r\n$1\r\nb\r\n",
+                e.execute(new String[]{"ZRANGE", "z", "0", "-1"})
+        );
+    }
+
+    @Test
+    void zcardReturnsCorrectMemberCount() {
+        e.execute(new String[]{"ZADD", "zcard1", "1", "a", "2", "b"});
+        assertEquals(":2\r\n", e.execute(new String[]{"ZCARD", "zcard1"}));
+    }
+
+    @Test
+    void zcardReturnsZeroForMissingKey() {
+        assertEquals(":0\r\n", e.execute(new String[]{"ZCARD", "missingZcard"}));
+    }
+
+    @Test
+    void zcardDoesNotCountUpdatedMemberTwice() {
+        e.execute(new String[]{"ZADD", "zcard2", "1", "a", "2", "b"});
+        e.execute(new String[]{"ZADD", "zcard2", "5", "a"});
+        assertEquals(":2\r\n", e.execute(new String[]{"ZCARD", "zcard2"}));
+    }
+
+    @Test
+    void zcardRejectsWrongNumberOfArguments() {
+        assertTrue(e.execute(new String[]{"ZCARD"}).startsWith("-"));
+        assertTrue(e.execute(new String[]{"ZCARD", "z", "extra"}).startsWith("-"));
+    }
+
+    @Test
+    void zcardRejectsWrongDataType() {
+        e.execute(new String[]{"SET", "zcardString", "hello"});
+        assertTrue(e.execute(new String[]{"ZCARD", "zcardString"}).startsWith("-"));
+    }
+
+
+    // ---------------- ADDITIONAL SORTED SET TESTS ----------------
+
+    @Test
+    void zrangeOrdersEqualScoresAlphabetically() {
+        e.execute(new String[]{
+                "ZADD", "equalScores",
+                "5", "Charlie",
+                "5", "Alice",
+                "5", "Bob"
+        });
+
+        assertEquals(
+                "*3\r\n$5\r\nAlice\r\n$3\r\nBob\r\n$7\r\nCharlie\r\n",
+                e.execute(new String[]{"ZRANGE", "equalScores", "0", "-1"})
+        );
+    }
+
+    @Test
+    void zaddUpdatingScoreChangesRangePosition() {
+        e.execute(new String[]{
+                "ZADD", "updateScore",
+                "1", "Alice",
+                "2", "Bob"
+        });
+
+        e.execute(new String[]{"ZADD", "updateScore", "3", "Alice"});
+
+        assertEquals(
+                "*2\r\n$3\r\nBob\r\n$5\r\nAlice\r\n",
+                e.execute(new String[]{"ZRANGE", "updateScore", "0", "-1"})
+        );
+    }
+
+    @Test
+    void zrangeHandlesNegativeIndexes() {
+        e.execute(new String[]{
+                "ZADD", "negativeRange",
+                "1", "A",
+                "2", "B",
+                "3", "C"
+        });
+
+        assertEquals(
+                "*2\r\n$1\r\nB\r\n$1\r\nC\r\n",
+                e.execute(new String[]{"ZRANGE", "negativeRange", "-2", "-1"})
+        );
+    }
+
+    @Test
+    void zrangeReturnsEmptyForOutOfRangeIndexes() {
+        e.execute(new String[]{"ZADD", "outsideRange", "1", "A"});
+
+        assertEquals(
+                "*0\r\n",
+                e.execute(new String[]{"ZRANGE", "outsideRange", "5", "10"})
+        );
+
+        assertEquals(
+                "*0\r\n",
+                e.execute(new String[]{"ZRANGE", "outsideRange", "0", "-5"})
+        );
+    }
+
+    @Test
+    void zrangeReturnsEmptyForMissingKey() {
+        assertEquals(
+                "*0\r\n",
+                e.execute(new String[]{"ZRANGE", "missingSortedSet", "0", "-1"})
+        );
+    }
+
+    @Test
+    void zrangeHandlesExtremeIntegerIndexes() {
+        e.execute(new String[]{
+                "ZADD", "extremeRange",
+                "1", "A",
+                "2", "B"
+        });
+
+        assertEquals(
+                "*0\r\n",
+                e.execute(new String[]{
+                        "ZRANGE", "extremeRange",
+                        "-2147483648", "-2147483648"
+                })
+        );
+    }
+
+    // ---------------- DEL TESTS ----------------
+
+    @Test
+    void delSupportsMultipleKeysAndMissingKeys() {
+        e.execute(new String[]{"SET", "delA", "one"});
+        e.execute(new String[]{"SET", "delB", "two"});
+
+        assertEquals(
+                ":2\r\n",
+                e.execute(new String[]{"DEL", "delA", "delB", "missing"})
+        );
+
+        assertEquals(
+                ":0\r\n",
+                e.execute(new String[]{"DEL", "delA", "delB"})
+        );
+    }
+
+    @Test
+    void delCountsDuplicateKeyOnlyOnce() {
+        e.execute(new String[]{"SET", "duplicateKey", "value"});
+
+        assertEquals(
+                ":1\r\n",
+                e.execute(new String[]{"DEL", "duplicateKey", "duplicateKey"})
+        );
+    }
+
+    // ---------------- FLUSHDB TESTS ----------------
+
+    @Test
+    void flushDbClearsAllTypes() {
+        e.execute(new String[]{"SET", "stringKey", "value"});
+        e.execute(new String[]{"RPUSH", "listKey", "item"});
+        e.execute(new String[]{"HSET", "hashKey", "field", "value"});
+        e.execute(new String[]{"SADD", "setKey", "member"});
+        e.execute(new String[]{"ZADD", "zsetKey", "10", "member"});
+
+        assertEquals(
+                "+OK\r\n",
+                e.execute(new String[]{"FLUSHDB"})
+        );
+
+        assertEquals(
+                ":0\r\n",
+                e.execute(new String[]{"DBSIZE"})
+        );
+    }
+
+    // ---------------- GETSET TEST ----------------
+
+    @Test
+    void supportsGetSet() {
+        assertEquals(
+                "$-1\r\n",
+                e.execute(new String[]{"GETSET", "city", "Hyderabad"})
+        );
+
+        assertEquals(
+                "$9\r\nHyderabad\r\n",
+                e.execute(new String[]{"GET", "city"})
+        );
+
+        assertEquals(
+                "$9\r\nHyderabad\r\n",
+                e.execute(new String[]{"GETSET", "city", "Mumbai"})
+        );
+
+        assertEquals(
+                "$6\r\nMumbai\r\n",
+                e.execute(new String[]{"GET", "city"})
+        );
+    }
+
+    // ---------------- MSET AND MGET TESTS ----------------
+
+    @Test
+    void supportsMultiSetAndMultiGet() {
+        assertEquals(
+                "+OK\r\n",
+                e.execute(new String[]{
+                        "MSET",
+                        "name", "Shantanu",
+                        "city", "Hyderabad",
+                        "language", "Java"
+                })
+        );
+
+        assertEquals(
+                "*3\r\n"
+                        + "$8\r\nShantanu\r\n"
+                        + "$9\r\nHyderabad\r\n"
+                        + "$4\r\nJava\r\n",
+                e.execute(new String[]{
+                        "MGET", "name", "city", "language"
+                })
+        );
+    }
+
+    // ---------------- RENAME TEST ----------------
+
+    @Test
+    void supportsRename() {
+        e.execute(new String[]{"SET", "oldkey", "RedisX"});
+
+        assertEquals(
+                "+OK\r\n",
+                e.execute(new String[]{"RENAME", "oldkey", "newkey"})
+        );
+
+        assertEquals(
+                "$-1\r\n",
+                e.execute(new String[]{"GET", "oldkey"})
+        );
+
+        assertEquals(
+                "$6\r\nRedisX\r\n",
+                e.execute(new String[]{"GET", "newkey"})
+        );
+    }
+
+    // ---------------- RENAMENX TEST ----------------
+
+    @Test
+    void supportsRenameNx() {
+        e.execute(new String[]{"SET", "source", "One"});
+        e.execute(new String[]{"SET", "destination", "Two"});
+
+        assertEquals(
+                ":0\r\n",
+                e.execute(new String[]{"RENAMENX", "source", "destination"})
+        );
+
+        assertEquals(
+                "$3\r\nOne\r\n",
+                e.execute(new String[]{"GET", "source"})
+        );
+
+        assertEquals(
+                "$3\r\nTwo\r\n",
+                e.execute(new String[]{"GET", "destination"})
+        );
+
+        assertEquals(
+                ":1\r\n",
+                e.execute(new String[]{"RENAMENX", "source", "newDestination"})
+        );
+    }
+
+    // ---------------- KEYS TEST ----------------
+
+    @Test
+    void supportsKeysPattern() {
+        e.execute(new String[]{"SET", "user:1", "A"});
+        e.execute(new String[]{"SET", "user:2", "B"});
+        e.execute(new String[]{"SET", "product:1", "C"});
+
+        assertEquals(
+                "*2\r\n"
+                        + "$6\r\nuser:1\r\n"
+                        + "$6\r\nuser:2\r\n",
+                e.execute(new String[]{"KEYS", "user:*"})
+        );
+    }
+
+    // ---------------- WRONG TYPE TESTS ----------------
+
+    @Test
+    void wrongTypeCommandsShouldReturnErrorsWithoutChangingStoredValues() {
+
+        String wrongTypeError =
+                "-ERR WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+        // Create one key of each supported data type.
+        e.execute(new String[]{"SET", "stringKey", "value"});
+        e.execute(new String[]{"RPUSH", "listKey", "item"});
+        e.execute(new String[]{"HSET", "hashKey", "name", "Ada"});
+        e.execute(new String[]{"SADD", "setKey", "member"});
+        e.execute(new String[]{"ZADD", "zsetKey", "10", "member"});
+
+        // Try commands that do not match the key's data type.
+        assertEquals(
+                wrongTypeError,
+                e.execute(new String[]{"LPUSH", "stringKey", "item"})
+        );
+
+        assertEquals(
+                wrongTypeError,
+                e.execute(new String[]{"GET", "listKey"})
+        );
+
+        assertEquals(
+                wrongTypeError,
+                e.execute(new String[]{"SADD", "hashKey", "member"})
+        );
+
+        assertEquals(
+                wrongTypeError,
+                e.execute(new String[]{"ZADD", "setKey", "1", "member"})
+        );
+
+        assertEquals(
+                wrongTypeError,
+                e.execute(new String[]{"HGETALL", "zsetKey"})
+        );
+
+        // Verify that failed commands did not change the original values.
+        assertEquals(
+                "$5\r\nvalue\r\n",
+                e.execute(new String[]{"GET", "stringKey"})
+        );
+
+        assertEquals(
+                "*1\r\n$4\r\nitem\r\n",
+                e.execute(new String[]{"LRANGE", "listKey", "0", "-1"})
+        );
+
+        assertEquals(
+                "$3\r\nAda\r\n",
+                e.execute(new String[]{"HGET", "hashKey", "name"})
+        );
+
+        assertEquals(
+                "*1\r\n$6\r\nmember\r\n",
+                e.execute(new String[]{"SMEMBERS", "setKey"})
+        );
+
+        assertEquals(
+                "*1\r\n$6\r\nmember\r\n",
+                e.execute(new String[]{"ZRANGE", "zsetKey", "0", "-1"})
+        );
+    }
+
+    // ---------------- SORTED SET EDGE CASE TESTS ----------------
+
+    @Test
+    void zaddRejectsNaNAndInfinityScores() {
+
+        assertTrue(e.execute(
+                new String[]{"ZADD", "z", "NaN", "nan"}
+        ).startsWith("-ERR "));
+
+        assertTrue(e.execute(
+                new String[]{"ZADD", "z", "Infinity", "positive"}
+        ).startsWith("-ERR "));
+
+        assertTrue(e.execute(
+                new String[]{"ZADD", "z", "-Infinity", "negative"}
+        ).startsWith("-ERR "));
+
+        // Verify that no member was inserted.
+        assertEquals(
+                "*0\r\n",
+                e.execute(new String[]{"ZRANGE", "z", "0", "-1"})
+        );
+    }
+
+    @Test
+    void zaddRejectsInvalidScoreWithoutChangingExistingData() {
+
+        e.execute(new String[]{"ZADD", "z", "10", "existing"});
+
+        assertTrue(e.execute(
+                new String[]{"ZADD", "z", "20", "new", "NaN", "invalid"}
+        ).startsWith("-ERR "));
+
+        // Existing member must remain; invalid command must not add "new".
+        assertEquals(
+                "*1\r\n$8\r\nexisting\r\n",
+                e.execute(new String[]{"ZRANGE", "z", "0", "-1"})
+        );
+    }
+
+    @Test
+    void zaddAcceptsVeryLargeAndVerySmallFiniteScores() {
+
+        assertEquals(
+                ":2\r\n",
+                e.execute(new String[]{
+                        "ZADD", "z",
+                        "1.7976931348623157E308", "large",
+                        "4.9E-324", "small"
+                })
+        );
+
+        assertEquals(
+                "*2\r\n$5\r\nsmall\r\n$5\r\nlarge\r\n",
+                e.execute(new String[]{"ZRANGE", "z", "0", "-1"})
+        );
+    }
+
+    @Test
+    void zaddRejectsMalformedNumericScore() {
+
+        assertTrue(e.execute(
+                new String[]{"ZADD", "z", "abc", "member"}
+        ).startsWith("-ERR "));
+
+        // Verify that the invalid score did not insert a member.
+        assertEquals(
+                "*0\r\n",
+                e.execute(new String[]{"ZRANGE", "z", "0", "-1"})
+        );
+    }
+
+
+    // ---------------- ZRANGE WITHSCORES REGRESSION TESTS ----------------
+
+    @Test
+    void zrangeWithScoresReturnsMembersAndScores() {
+        e.execute(new String[]{
+            "ZADD", "withScores",
+            "10", "Java",
+            "20", "Spring",
+            "30", "React"
+        });
+
+        assertEquals(
+            "*6\r\n"
+                + "$4\r\nJava\r\n"
+                + "$4\r\n10.0\r\n"
+                + "$6\r\nSpring\r\n"
+                + "$4\r\n20.0\r\n"
+                + "$5\r\nReact\r\n"
+                + "$4\r\n30.0\r\n",
+            e.execute(new String[]{
+                "ZRANGE", "withScores", "0", "-1", "WITHSCORES"
+            })
+        );
+    }
+
+    @Test
+    void zrangeRejectsInvalidWithScoresOption() {
+        e.execute(new String[]{
+            "ZADD", "invalidOption",
+            "10", "Java"
+        });
+
+        assertEquals(
+            "-ERR syntax error\r\n",
+            e.execute(new String[]{
+                "ZRANGE", "invalidOption", "0", "-1", "INVALID"
+            })
+        );
+    }
+
+    @Test
+    void zrangeWithoutOptionReturnsMembersOnly() {
+        e.execute(new String[]{
+            "ZADD", "membersOnly",
+            "10", "Java",
+            "20", "Spring"
+        });
+
+        assertEquals(
+            "*2\r\n"
+                + "$4\r\nJava\r\n"
+                + "$6\r\nSpring\r\n",
+            e.execute(new String[]{
+                "ZRANGE", "membersOnly", "0", "-1"
+            })
+        );
+    }
+
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/command/TransactionCommandTest.java
+==========================================================================================
+
+
+package com.shantanu.redis.command;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import com.shantanu.redis.RedisStore;
+
+class TransactionCommandTest {
+
+    private RedisStore store;
+    private CommandExecutor executor;
+
+    @BeforeEach
+    void setUp() {
+        store = new RedisStore();
+        executor = new CommandExecutor(store);
+    }
+
+    @Test
+    void multiQueuesCommandsAndExecReturnsNestedRespReplies() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "city", "Hyderabad"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"GET", "city"})
+        );
+
+        assertEquals(
+            "*2\r\n+OK\r\n$9\r\nHyderabad\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals("Hyderabad", store.get("city"));
+    }
+
+    @Test
+    void discardDropsQueuedCommands() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "discarded", "yes"})
+        );
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"DISCARD"})
+        );
+
+        assertEquals(null, store.get("discarded"));
+
+        assertEquals(
+            "-ERR EXEC without MULTI\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+    }
+
+    @Test
+    void execOutsideMultiReturnsError() {
+        assertEquals(
+            "-ERR EXEC without MULTI\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+    }
+
+    @Test
+    void discardOutsideMultiReturnsError() {
+        assertEquals(
+            "-ERR DISCARD without MULTI\r\n",
+            executor.execute(new String[]{"DISCARD"})
+        );
+    }
+
+    @Test
+    void nestedMultiMarksTransactionDirtyAndExecAborts() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "-ERR MULTI calls can not be nested\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "kept", "yes"})
+        );
+
+        assertEquals(
+            "-ERR EXECABORT Transaction discarded because of previous errors.\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals(null, store.get("kept"));
+    }
+
+    @Test
+    void runtimeCommandErrorIsReturnedAsAnExecArrayElementAndLaterCommandsRun() {
+
+        // Store a non-numeric value before starting the transaction.
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"SET", "not-an-integer", "abc"})
+        );
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"INCR", "not-an-integer"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "after-error", "yes"})
+        );
+
+        String result = executor.execute(new String[]{"EXEC"});
+
+        assertEquals(
+            "*2\r\n-ERR value is not an integer or out of range\r\n+OK\r\n",
+            result
+        );
+
+        // The second queued command must execute even after INCR fails.
+        assertEquals("yes", store.get("after-error"));
+    }
+
+    @Test
+    void transactionStateIsScopedToExecutorConnection() {
+        CommandExecutor secondConnection = new CommandExecutor(store);
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "private-queue", "value"})
+        );
+
+        assertEquals(
+            "$-1\r\n",
+            secondConnection.execute(new String[]{"GET", "private-queue"})
+        );
+
+        assertEquals(
+            "*1\r\n+OK\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals(
+            "$5\r\nvalue\r\n",
+            secondConnection.execute(new String[]{"GET", "private-queue"})
+        );
+    }
+
+
+    @Test
+    void queueTimeUnknownCommandMarksTransactionDirtyAndExecAborts() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "-ERR unknown command\r\n",
+            executor.execute(new String[]{"NOT_A_REDISX_COMMAND"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "must-not-run", "value"})
+        );
+
+        assertEquals(
+            "-ERR EXECABORT Transaction discarded because of previous errors.\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals(null, store.get("must-not-run"));
+    }
+
+    @Test
+    void queueTimeWrongArityMarksTransactionDirtyAndExecAborts() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "-ERR wrong number of arguments\r\n",
+            executor.execute(new String[]{"GET"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "must-not-run-arity", "value"})
+        );
+
+        assertEquals(
+            "-ERR EXECABORT Transaction discarded because of previous errors.\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals(null, store.get("must-not-run-arity"));
+    }
+
+    @Test
+    void transactionControlErrorInsideMultiMarksTransactionDirty() {
+        assertEquals("+OK\r\n", executor.execute(new String[]{"MULTI"}));
+        assertEquals("-ERR WATCH inside MULTI is not allowed\r\n",
+            executor.execute(new String[]{"WATCH", "some-key"}));
+
+        assertEquals("+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "control-error-key", "value"}));
+
+        assertEquals(
+            "-ERR EXECABORT Transaction discarded because of previous errors.\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals(null, store.get("control-error-key"));
+    }
+
+    @Test
+    void discardClearsDirtyStateAndAllowsNextTransaction() {
+        assertEquals("+OK\r\n", executor.execute(new String[]{"MULTI"}));
+        assertEquals("-ERR unknown command\r\n",
+            executor.execute(new String[]{"NOT_A_REDISX_COMMAND"}));
+
+        assertEquals("+OK\r\n", executor.execute(new String[]{"DISCARD"}));
+
+        assertEquals("+OK\r\n", executor.execute(new String[]{"MULTI"}));
+        assertEquals("+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "after-discard", "yes"}));
+        assertEquals("*1\r\n+OK\r\n", executor.execute(new String[]{"EXEC"}));
+
+        assertEquals("yes", store.get("after-discard"));
+    }
+
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/protocol/RespParserTest.java
+==========================================================================================
+
+
+package com.shantanu.redis.protocol;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+
+import org.junit.jupiter.api.Test;
+
+class RespParserTest {
+
+    private final RespParser parser = new RespParser();
+
+    @Test
+    void parsesSetRequest() throws Exception {
+
+        String wire =
+            "*3\r\n" +
+            "$3\r\nSET\r\n" +
+            "$4\r\nname\r\n" +
+            "$8\r\nShantanu\r\n";
+
+        assertArrayEquals(
+            new String[]{"SET", "name", "Shantanu"},
+            parser.parse(input(wire))
+        );
+    }
+
+    @Test
+    void readsUtf8BulkStringByByteLength() throws Exception {
+
+        byte[] value = "café".getBytes(StandardCharsets.UTF_8);
+
+        byte[] prefix =
+            "*2\r\n$3\r\nSET\r\n$5\r\n".getBytes(StandardCharsets.UTF_8);
+
+        byte[] suffix = "\r\n".getBytes(StandardCharsets.UTF_8);
+
+        byte[] wire = new byte[
+            prefix.length + value.length + suffix.length
+        ];
+
+        System.arraycopy(prefix, 0, wire, 0, prefix.length);
+        System.arraycopy(value, 0, wire, prefix.length, value.length);
+        System.arraycopy(
+            suffix,
+            0,
+            wire,
+            prefix.length + value.length,
+            suffix.length
+        );
+
+        assertEquals(
+            "café",
+            parser.parse(new ByteArrayInputStream(wire))[1]
+        );
+    }
+
+    @Test
+    void rejectsNonArrayRequest() {
+
+        assertThrows(
+            IOException.class,
+            () -> parser.parse(input("PING\r\n"))
+        );
+    }
+
+    @Test
+    void rejectsIncompleteBulkString() {
+
+        String wire =
+            "*2\r\n" +
+            "$3\r\nSET\r\n" +
+            "$4\r\nabc";
+
+        assertThrows(
+            IOException.class,
+            () -> parser.parse(input(wire))
+        );
+    }
+
+    @Test
+    void rejectsInvalidBulkStringTerminator() {
+
+        String wire =
+            "*1\r\n" +
+            "$3\r\nGETxx";
+
+        assertThrows(
+            IOException.class,
+            () -> parser.parse(input(wire))
+        );
+    }
+
+    @Test
+    void rejectsArrayWithZeroElements() {
+
+        assertThrows(
+            IOException.class,
+            () -> parser.parse(input("*0\r\n"))
+        );
+    }
+
+    @Test
+    void rejectsArrayAboveElementLimit() {
+
+        assertThrows(
+            IOException.class,
+            () -> parser.parse(input("*1025\r\n"))
+        );
+    }
+
+    @Test
+    void rejectsAggregateRequestAboveLimit() throws Exception {
+
+        int bulkSize = 16 * 1024 * 1024;
+
+        ByteArrayOutputStream header = new ByteArrayOutputStream();
+
+        header.write(
+            ("*2\r\n$" + bulkSize + "\r\n")
+                .getBytes(StandardCharsets.UTF_8)
+        );
+
+        InputStream firstPayload = new ByteArrayInputStream(
+            new byte[bulkSize]
+        );
+
+        InputStream firstTerminator = input("\r\n");
+
+        InputStream secondHeader = input(
+            "$" + bulkSize + "\r\n"
+        );
+
+        InputStream secondPayload = new ByteArrayInputStream(
+            new byte[bulkSize]
+        );
+
+        InputStream wire = new java.io.SequenceInputStream(
+            java.util.Collections.enumeration(
+                java.util.List.of(
+                    new ByteArrayInputStream(header.toByteArray()),
+                    firstPayload,
+                    firstTerminator,
+                    secondHeader,
+                    secondPayload
+                )
+            )
+        );
+
+        IOException exception = assertThrows(
+            IOException.class,
+            () -> parser.parse(wire)
+        );
+
+        assertTrue(
+            exception.getMessage().contains("maximum size")
+        );
+    }
+
+    private ByteArrayInputStream input(String value) {
+
+        return new ByteArrayInputStream(
+            value.getBytes(StandardCharsets.UTF_8)
+        );
+    }
+
+@Test
+void acceptsLineAtMaximumLength() {
+
+    String wire = "*" + "0".repeat(64 * 1024 - 1) + "\r\n";
+
+    IOException exception = assertThrows(
+        IOException.class,
+        () -> parser.parse(input(wire))
+    );
+
+    assertTrue(
+        exception.getMessage().contains("array length out of range")
+    );
+}
+
+@Test
+void rejectsLineAboveMaximumLength() {
+
+    String wire = "*" + "0".repeat(64 * 1024) + "\r\n";
+
+    IOException exception = assertThrows(
+        IOException.class,
+        () -> parser.parse(input(wire))
+    );
+
+    assertTrue(
+        exception.getMessage().contains("line too long")
+    );
+}
+
+@Test
+void parsesMultipleRequestsFromSameConnection() throws Exception {
+
+    String wire =
+        "*1\r\n$4\r\nPING\r\n" +
+        "*2\r\n$3\r\nGET\r\n$4\r\nname\r\n";
+
+    ByteArrayInputStream stream = input(wire);
+
+    assertArrayEquals(
+        new String[]{"PING"},
+        parser.parse(stream)
+    );
+
+    assertArrayEquals(
+        new String[]{"GET", "name"},
+        parser.parse(stream)
+    );
+
+    assertNull(parser.parse(stream));
+}
+
+@Test
+void returnsNullWhenConnectionIsAlreadyAtEof() throws Exception {
+    assertNull(parser.parse(input("")));
+}
+
+@Test
+void rejectsIncompleteArrayHeader() {
+
+    assertThrows(
+        IOException.class,
+        () -> parser.parse(input("*3"))
+    );
+}
+
+@Test
+void rejectsInvalidArrayLength() {
+
+    assertThrows(
+        IOException.class,
+        () -> parser.parse(input("*abc\r\n"))
+    );
+}
+
+@Test
+void rejectsNegativeBulkLength() {
+
+    assertThrows(
+        IOException.class,
+        () -> parser.parse(input("*1\r\n$-1\r\n"))
+    );
+}
+
+@Test
+void rejectsBulkStringAboveMaximumSize() {
+
+    assertThrows(
+        IOException.class,
+        () -> parser.parse(input("*1\r\n$16777217\r\n"))
+    );
+}
+
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/response/RedisResponseTest.java
+==========================================================================================
+
+package com.shantanu.redis.response;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.util.Arrays;
+import java.util.List;
+
+import org.junit.jupiter.api.Test;
+
+class RedisResponseTest {
+
+    @Test
+    void shouldEncodeSimpleString() {
+        assertEquals("+OK\r\n", RedisResponse.simpleString("OK"));
+    }
+
+    @Test
+    void shouldEncodeError() {
+        assertEquals("-ERR something went wrong\r\n",
+                RedisResponse.error("something went wrong"));
+    }
+
+    @Test
+    void shouldEncodeInteger() {
+        assertEquals(":100\r\n", RedisResponse.integer(100));
+    }
+
+    @Test
+    void shouldEncodeNullBulkString() {
+        assertEquals("$-1\r\n", RedisResponse.nullBulkString());
+        assertEquals("$-1\r\n", RedisResponse.bulkString(null));
+    }
+
+    @Test
+    void shouldCalculateUtf8ByteLength() {
+        assertEquals("$5\r\ncafé\r\n", RedisResponse.bulkString("café"));
+    }
+
+    @Test
+    void shouldEncodeEmptyBulkString() {
+        assertEquals("$0\r\n\r\n", RedisResponse.bulkString(""));
+    }
+
+    @Test
+    void shouldEncodeArrayWithNullElements() {
+        List<String> values = Arrays.asList("Java", null, "RedisX");
+
+        assertEquals(
+                "*3\r\n$4\r\nJava\r\n$-1\r\n$6\r\nRedisX\r\n",
+                RedisResponse.array(values)
+        );
+    }
+
+    @Test
+    void shouldEncodeEmptyArray() {
+        assertEquals("*0\r\n", RedisResponse.array(List.of()));
+    }
+
+    @Test
+    void shouldAllowLineBreaksInsideBulkStrings() {
+        assertEquals("$7\r\nhello\r\n\r\n",
+                RedisResponse.bulkString("hello\r\n"));
+    }
+
+    @Test
+    void shouldRejectLineBreaksInSimpleStrings() {
+        assertThrows(IllegalArgumentException.class,
+                () -> RedisResponse.simpleString("OK\r\nINJECTED"));
+    }
+
+    @Test
+    void shouldRejectLineBreaksInErrors() {
+        assertThrows(IllegalArgumentException.class,
+                () -> RedisResponse.error("error\r\nINJECTED"));
+    }
+
+    @Test
+    void shouldRejectNullArrayCollection() {
+        assertThrows(NullPointerException.class,
+                () -> RedisResponse.array(null));
+    }
+}

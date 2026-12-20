@@ -3,6 +3,9 @@ package com.shantanu.redis.api;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.ConstraintViolationException;
 
+import org.springframework.dao.DataAccessException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -15,6 +18,22 @@ import org.springframework.web.server.ResponseStatusException;
 /** Centralizes consistent JSON error responses for the RedisX REST API. */
 @RestControllerAdvice
 public class GlobalExceptionHandler {
+    private static final Logger log =
+        LoggerFactory.getLogger(GlobalExceptionHandler.class);
+
+    @ExceptionHandler(DataAccessException.class)
+    public ResponseEntity<ApiError> handleDatabaseUnavailable(
+        DataAccessException exception,
+        HttpServletRequest request
+    ) {
+        log.error("Database operation failed; database service may be unavailable", exception);
+        return response(
+            HttpStatus.SERVICE_UNAVAILABLE,
+            "Database service is temporarily unavailable",
+            request
+        );
+    }
+
 
     public record ApiError(
         int status,

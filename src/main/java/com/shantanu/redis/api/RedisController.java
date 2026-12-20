@@ -6,6 +6,8 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -24,6 +26,9 @@ import com.shantanu.redis.oracle.OracleAuditService;
 @RequestMapping("/api")
 @CrossOrigin(origins = "http://localhost:5173")
 public class RedisController {
+    private static final Logger log =
+        LoggerFactory.getLogger(RedisController.class);
+
 
     private final RedisStore store;
 
@@ -272,8 +277,9 @@ public class RedisController {
 
             } catch (Exception ex) {
 
-                System.err.println(
-                    "Oracle audit write failed: " + ex.getMessage()
+                log.error(
+                    "Oracle audit write failed; Redis command completed but audit record was not persisted",
+                    ex
                 );
             }
         });

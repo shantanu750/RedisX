@@ -2,9 +2,11 @@ services:
   redisx:
     build: .
     container_name: redisx-server
+    env_file:
+      - .env
     ports:
-      - "8080:8080"
-      - "6380:6380"
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:6380:6380"
     environment:
       REDISX_DATA_FILE: /app/data/redisx-dump.json
     volumes:
@@ -21,7 +23,7 @@ services:
     build: ./frontend
     container_name: redisx-dashboard
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     depends_on:
       redisx:
         condition: service_healthy

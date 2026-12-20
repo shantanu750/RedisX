@@ -1,0 +1,3439 @@
+
+================================================================================
+FILE: backups/batch9_auth_patch_20261211_225301/src/main/java/com/shantanu/redis/ClientHandler.java
+================================================================================
+package com.shantanu.redis;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
+import com.shantanu.redis.command.CommandExecutor;
+import com.shantanu.redis.protocol.RespParser;
+import com.shantanu.redis.pubsub.PubSubBroker;
+
+public class ClientHandler implements Runnable {
+    private final Socket clientSocket;
+    private final RedisStore redisStore;
+    private final RespParser respParser = new RespParser();
+
+    public ClientHandler(Socket socket, RedisStore store) {
+        this.clientSocket = socket;
+        this.redisStore = store;
+    }
+
+    @Override
+    public void run() {
+        String thread = Thread.currentThread().getName();
+        PubSubBroker.Client pubSubClient = null;
+
+        try (Socket socket = clientSocket;
+             InputStream input = socket.getInputStream()) {
+
+            socket.setSoTimeout(120_000);
+            pubSubClient = redisStore.pubSubBroker().newClient(socket.getOutputStream());
+            CommandExecutor commandExecutor =
+                new CommandExecutor(redisStore, pubSubClient);
+            commandExecutor.recordConnection();
+
+            while (!socket.isClosed()) {
+                // Pub/Sub connections are intentionally long-lived while subscribed.
+                socket.setSoTimeout(
+                    redisStore.pubSubBroker().isSubscribed(pubSubClient) ? 0 : 120_000
+                );
+                String[] args = respParser.parse(input);
+                if (args == null) break;
+
+                String response = commandExecutor.execute(args);
+                if (!pubSubClient.send(response.getBytes(StandardCharsets.UTF_8))) {
+                    break;
+                }
+            }
+        } catch (IOException e) {
+            System.out.println(thread + " client disconnected/protocol error: " + e.getMessage());
+        } finally {
+            if (pubSubClient != null) {
+                redisStore.pubSubBroker().disconnect(pubSubClient);
+            }
+            System.out.println(thread + " finished");
+        }
+    }
+}
+
+
+================================================================================
+FILE: backups/batch9_auth_patch_20261211_225301/src/main/java/com/shantanu/redis/command/CommandExecutor.java
+================================================================================
+package com.shantanu.redis.command;
+
+import java.time.Duration;
+import java.util.*;
+
+import com.shantanu.redis.RedisStore;
+import com.shantanu.redis.response.RedisResponse;
+import com.shantanu.redis.pubsub.PubSubBroker;
+
+/**
+ * Executes the RedisX-supported RESP command subset.
+ */
+public class CommandExecutor {
+
+    private final RedisStore redisStore;
+    private final PubSubBroker.Client pubSubClient;
+    private final List<String[]> transactionQueue = new ArrayList<>();
+    private boolean inTransaction;
+    private final Map<String, Long> watchedKeyVersions = new LinkedHashMap<>();
+    private Long watchedFlushVersion;
+
+    public CommandExecutor(RedisStore redisStore) {
+        this(redisStore, null);
+    }
+
+    public CommandExecutor(RedisStore redisStore, PubSubBroker.Client pubSubClient) {
+        this.redisStore = redisStore;
+        this.pubSubClient = pubSubClient;
+    }
+
+    public void recordConnection() {
+        redisStore.recordConnection();
+    }
+
+    public String execute(String[] p) {
+
+        if (p == null || p.length == 0) {
+            return RedisResponse.error("empty command");
+        }
+
+        redisStore.recordCommand();
+
+        String c = p[0].toUpperCase(Locale.ROOT);
+
+        // Transaction-control commands are handled by this connection's executor.
+        switch (c) {
+            case "SUBSCRIBE":
+                if (inTransaction) return RedisResponse.error("SUBSCRIBE inside MULTI is not allowed");
+                return subscribe(p);
+            case "UNSUBSCRIBE":
+                if (inTransaction) return RedisResponse.error("UNSUBSCRIBE inside MULTI is not allowed");
+                return unsubscribe(p);
+            case "WATCH":
+                if (p.length < 2) {
+                    return RedisResponse.error("wrong number of arguments");
+                }
+                if (inTransaction) {
+                    return RedisResponse.error("WATCH inside MULTI is not allowed");
+                }
+                RedisStore.WatchState newlyWatched =
+                    redisStore.captureWatchState(Arrays.asList(p).subList(1, p.length));
+                if (watchedFlushVersion == null) {
+                    watchedFlushVersion = newlyWatched.flushVersion();
+                }
+                watchedKeyVersions.putAll(newlyWatched.keyVersions());
+                return RedisResponse.simpleString("OK");
+
+            case "UNWATCH":
+                if (p.length != 1) {
+                    return RedisResponse.error("wrong number of arguments");
+                }
+                clearWatchState();
+                return RedisResponse.simpleString("OK");
+
+            case "MULTI":
+                if (p.length != 1) {
+                    return RedisResponse.error("wrong number of arguments");
+                }
+                if (inTransaction) {
+                    return RedisResponse.error("MULTI calls can not be nested");
+                }
+                inTransaction = true;
+                transactionQueue.clear();
+                return RedisResponse.simpleString("OK");
+
+            case "DISCARD":
+                if (p.length != 1) {
+                    return RedisResponse.error("wrong number of arguments");
+                }
+                if (!inTransaction) {
+                    return RedisResponse.error("DISCARD without MULTI");
+                }
+                transactionQueue.clear();
+                inTransaction = false;
+                clearWatchState();
+                return RedisResponse.simpleString("OK");
+
+            case "EXEC":
+                if (p.length != 1) {
+                    return RedisResponse.error("wrong number of arguments");
+                }
+                if (!inTransaction) {
+                    return RedisResponse.error("EXEC without MULTI");
+                }
+                return executeTransaction();
+            default:
+                break;
+        }
+
+        if (inTransaction) {
+            transactionQueue.add(p.clone());
+            return RedisResponse.simpleString("QUEUED");
+        }
+
+        return executeDirect(p);
+    }
+
+    private String executeTransaction() {
+        List<String[]> queued = new ArrayList<>(transactionQueue);
+        transactionQueue.clear();
+        inTransaction = false;
+
+        RedisStore.WatchState watchState = watchedFlushVersion == null
+            ? null
+            : new RedisStore.WatchState(
+                watchedFlushVersion,
+                new LinkedHashMap<>(watchedKeyVersions)
+            );
+        clearWatchState();
+
+        return redisStore.executeAtomically(() -> {
+            if (watchState != null && redisStore.hasWatchChanges(watchState)) {
+                // RESP2 null array: EXEC was aborted because a watched key changed.
+                return "*-1\r\n";
+            }
+
+            List<String> responses = new ArrayList<>(queued.size());
+            for (String[] command : queued) {
+                responses.add(executeDirect(command));
+            }
+            return RedisResponse.arrayOfRawResponses(responses);
+        });
+    }
+
+    private void clearWatchState() {
+        watchedKeyVersions.clear();
+        watchedFlushVersion = null;
+    }
+
+    /**
+     * Executes a regular command without recording it again. This is used by
+     * EXEC so each submitted command contributes to metrics only once.
+     */
+    private String executeDirect(String[] p) {
+        String c = p[0].toUpperCase(Locale.ROOT);
+
+        try {
+            return switch (c) {
+
+                // -------------------- CONNECTION --------------------
+
+                case "PING" -> {
+                    if (p.length == 1) {
+                        yield RedisResponse.simpleString("PONG");
+                    }
+
+                    if (p.length == 2) {
+                        yield RedisResponse.bulkString(p[1]);
+                    }
+
+                    throw wrongArgs();
+                }
+
+                case "PUBLISH" -> publish(p);
+
+                // -------------------- STRING COMMANDS --------------------
+
+                case "SET" -> set(p);
+
+                case "GET" -> {
+                    require(p, 2);
+
+                    String value = redisStore.get(p[1]);
+
+                    yield value == null
+                        ? RedisResponse.nullBulkString()
+                        : RedisResponse.bulkString(value);
+                }
+
+                case "GETSET" -> getSet(p);
+
+                case "MSET" -> multiSet(p);
+
+                case "MGET" -> multiGet(p);
+
+                case "TYPE" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.simpleString(
+                        redisStore.typeOf(p[1])
+                    );
+                }
+
+                case "STRLEN" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.integer(
+                        redisStore.stringLength(p[1])
+                    );
+                }
+
+                case "APPEND" -> {
+                    require(p, 3);
+
+                    yield RedisResponse.integer(
+                        redisStore.append(p[1], p[2])
+                    );
+                }
+
+                case "INCR" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.integer(
+                        redisStore.increment(p[1])
+                    );
+                }
+
+                case "DECR" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.integer(
+                        redisStore.decrement(p[1])
+                    );
+                }
+
+                // -------------------- KEY COMMANDS --------------------
+
+                case "DEL" -> del(p);
+
+                case "EXISTS" -> {
+                    if (p.length < 2) {
+                        throw wrongArgs();
+                    }
+
+                    long count = 0;
+
+                    for (int i = 1; i < p.length; i++) {
+                        if (redisStore.exists(p[i])) {
+                            count++;
+                        }
+                    }
+
+                    yield RedisResponse.integer(count);
+                }
+
+                case "RENAME" -> {
+                    require(p, 3);
+
+                    redisStore.rename(p[1], p[2]);
+
+                    yield RedisResponse.simpleString("OK");
+                }
+
+                case "RENAMENX" -> {
+                    require(p, 3);
+
+                    yield RedisResponse.integer(
+                        redisStore.renameIfAbsent(p[1], p[2]) ? 1 : 0
+                    );
+                }
+
+                case "KEYS" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.array(
+                        redisStore.keys(p[1])
+                    );
+                }
+
+                case "EXPIRE" -> {
+                    require(p, 3);
+
+                    yield RedisResponse.integer(
+                        redisStore.expire(
+                            p[1],
+                            Duration.ofSeconds(parseLong(p[2]))
+                        ) ? 1 : 0
+                    );
+                }
+
+                case "TTL" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.integer(
+                        redisStore.ttl(p[1])
+                    );
+                }
+
+                case "PERSIST" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.integer(
+                        redisStore.persistKey(p[1]) ? 1 : 0
+                    );
+                }
+
+                case "DBSIZE" -> {
+                    require(p, 1);
+
+                    yield RedisResponse.integer(
+                        redisStore.size()
+                    );
+                }
+
+                case "FLUSHDB" -> {
+                    require(p, 1);
+
+                    redisStore.clear();
+
+                    yield RedisResponse.simpleString("OK");
+                }
+
+                // -------------------- LIST COMMANDS --------------------
+
+                case "LPUSH" -> listPush(p, true);
+
+                case "RPUSH" -> listPush(p, false);
+
+                case "LPOP" -> listPop(p, true);
+
+                case "RPOP" -> listPop(p, false);
+
+                case "LRANGE" -> listRange(p);
+
+                case "LLEN" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.integer(
+                        redisStore.listLength(p[1])
+                    );
+                }
+
+                // -------------------- HASH COMMANDS --------------------
+
+                case "HSET" -> hashSet(p);
+
+                case "HGET" -> {
+                    require(p, 3);
+
+                    String value = redisStore.hashGet(p[1], p[2]);
+
+                    yield value == null
+                        ? RedisResponse.nullBulkString()
+                        : RedisResponse.bulkString(value);
+                }
+
+                case "HGETALL" -> {
+                    require(p, 2);
+
+                    List<String> result = new ArrayList<>();
+
+                    redisStore.hashGetAll(p[1]).forEach((key, value) -> {
+                        result.add(key);
+                        result.add(value);
+                    });
+
+                    yield RedisResponse.array(result);
+                }
+
+                // -------------------- SET COMMANDS --------------------
+
+                case "SADD" -> setAdd(p);
+
+                case "SREM" -> setRemove(p);
+
+                case "SCARD" -> scard(p);
+
+                case "SMEMBERS" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.array(
+                        redisStore.setMembers(p[1])
+                    );
+                }
+
+                // -------------------- SORTED SET COMMANDS --------------------
+
+                case "ZADD" -> zadd(p);
+
+                case "ZRANGE" -> zrange(p);
+
+                case "ZCARD" -> zcard(p);
+
+                // -------------------- UNKNOWN COMMAND --------------------
+
+                default -> RedisResponse.error("unknown command");
+            };
+
+        } catch (IllegalArgumentException e) {
+            return RedisResponse.error(e.getMessage());
+
+        } catch (ArithmeticException e) {
+            return RedisResponse.error(
+                "value is not an integer or out of range"
+            );
+
+        } catch (IllegalStateException e) {
+            return RedisResponse.error(
+                "storage error: " + e.getMessage()
+            );
+        }
+    }
+
+    // -------------------- PUB/SUB HELPERS --------------------
+
+    private String subscribe(String[] p) {
+        if (p.length < 2) throw wrongArgs();
+        if (pubSubClient == null) return RedisResponse.error("Pub/Sub is only available over TCP");
+        List<String> frames = new ArrayList<>();
+        for (int i = 1; i < p.length; i++) {
+            int count = redisStore.pubSubBroker().subscribe(pubSubClient, p[i]);
+            frames.add(new String(PubSubBroker.encodeArray(
+                Arrays.asList("subscribe", p[i], count)
+            ), java.nio.charset.StandardCharsets.UTF_8));
+        }
+        return String.join("", frames);
+    }
+
+    private String unsubscribe(String[] p) {
+        if (pubSubClient == null) return RedisResponse.error("Pub/Sub is only available over TCP");
+        List<String> channels = p.length == 1
+            ? redisStore.pubSubBroker().unsubscribeAll(pubSubClient)
+            : Arrays.asList(p).subList(1, p.length);
+        if (channels.isEmpty()) {
+            return new String(PubSubBroker.encodeArray(
+                Arrays.asList("unsubscribe", null, 0)
+            ), java.nio.charset.StandardCharsets.UTF_8);
+        }
+        List<String> frames = new ArrayList<>();
+        for (String channel : channels) {
+            int count = redisStore.pubSubBroker().unsubscribe(pubSubClient, channel);
+            frames.add(new String(PubSubBroker.encodeArray(
+                Arrays.asList("unsubscribe", channel, count)
+            ), java.nio.charset.StandardCharsets.UTF_8));
+        }
+        return String.join("", frames);
+    }
+
+    private String publish(String[] p) {
+        require(p, 3);
+        int receivers = redisStore.pubSubBroker().publish(p[1], p[2]);
+        return RedisResponse.integer(receivers);
+    }
+
+    // -------------------- STRING HELPERS --------------------
+
+    private String set(String[] p) {
+
+        if (p.length != 3 && p.length != 5) {
+            throw wrongArgs();
+        }
+
+        if (p.length == 3) {
+            redisStore.set(p[1], p[2]);
+
+        } else {
+            if (!p[3].equalsIgnoreCase("EX")) {
+                return RedisResponse.error("syntax error");
+            }
+
+            long seconds = parseLong(p[4]);
+
+            if (seconds <= 0) {
+                return RedisResponse.error("invalid expire time");
+            }
+
+            redisStore.set(
+                p[1],
+                p[2],
+                Duration.ofSeconds(seconds)
+            );
+        }
+
+        return RedisResponse.simpleString("OK");
+    }
+
+    private String getSet(String[] p) {
+
+        require(p, 3);
+
+        String previous = redisStore.getSet(p[1], p[2]);
+
+        return previous == null
+            ? RedisResponse.nullBulkString()
+            : RedisResponse.bulkString(previous);
+    }
+
+    private String multiSet(String[] p) {
+
+        if (p.length < 3 || p.length % 2 == 0) {
+            throw wrongArgs();
+        }
+
+        Map<String, String> values = new LinkedHashMap<>();
+
+        for (int i = 1; i < p.length; i += 2) {
+            values.put(p[i], p[i + 1]);
+        }
+
+        redisStore.multiSet(values);
+
+        return RedisResponse.simpleString("OK");
+    }
+
+    private String multiGet(String[] p) {
+
+        if (p.length < 2) {
+            throw wrongArgs();
+        }
+
+        List<String> keys = Arrays.asList(p).subList(1, p.length);
+
+        List<String> values = redisStore.multiGet(keys);
+
+        return RedisResponse.array(values);
+    }
+
+    // -------------------- KEY HELPERS --------------------
+
+    private String del(String[] p) {
+
+        if (p.length < 2) {
+            throw wrongArgs();
+        }
+
+        long count = 0;
+
+        for (int i = 1; i < p.length; i++) {
+            if (redisStore.delete(p[i])) {
+                count++;
+            }
+        }
+
+        return RedisResponse.integer(count);
+    }
+
+    // -------------------- LIST HELPERS --------------------
+
+    private String listPush(String[] p, boolean left) {
+
+        if (p.length < 3) {
+            throw wrongArgs();
+        }
+
+        return RedisResponse.integer(
+            redisStore.listPush(
+                p[1],
+                left,
+                Arrays.asList(p).subList(2, p.length)
+            )
+        );
+    }
+
+    private String listPop(String[] p, boolean left) {
+
+        require(p, 2);
+
+        String value = redisStore.listPop(p[1], left);
+
+        return value == null
+            ? RedisResponse.nullBulkString()
+            : RedisResponse.bulkString(value);
+    }
+
+    private String listRange(String[] p) {
+
+        require(p, 4);
+
+        return RedisResponse.array(
+            redisStore.listRange(
+                p[1],
+                toInt(p[2]),
+                toInt(p[3])
+            )
+        );
+    }
+
+    // -------------------- HASH HELPERS --------------------
+
+    private String hashSet(String[] p) {
+
+        if (p.length < 4 || p.length % 2 != 0) {
+            throw wrongArgs();
+        }
+
+        Map<String, String> values = new LinkedHashMap<>();
+
+        for (int i = 2; i < p.length; i += 2) {
+            values.put(p[i], p[i + 1]);
+        }
+
+        return RedisResponse.integer(
+            redisStore.hashSet(p[1], values)
+        );
+    }
+
+    // -------------------- SET HELPERS --------------------
+
+    private String setAdd(String[] p) {
+
+        if (p.length < 3) {
+            throw wrongArgs();
+        }
+
+        return RedisResponse.integer(
+            redisStore.setAdd(
+                p[1],
+                Arrays.asList(p).subList(2, p.length)
+            )
+        );
+    }
+
+    private String setRemove(String[] p) {
+
+        if (p.length < 3) {
+            throw wrongArgs();
+        }
+
+        return RedisResponse.integer(
+            redisStore.setRemove(
+                p[1],
+                Arrays.asList(p).subList(2, p.length)
+            )
+        );
+    }
+
+    private String scard(String[] p) {
+        require(p, 2);
+        return RedisResponse.integer(
+            redisStore.setCardinality(p[1])
+        );
+    }
+
+    // -------------------- SORTED SET HELPERS --------------------
+
+    private String zadd(String[] p) {
+
+        if (p.length < 4 || p.length % 2 != 0) {
+            throw wrongArgs();
+        }
+
+        Map<String, Double> values = new LinkedHashMap<>();
+
+        for (int i = 2; i < p.length; i += 2) {
+
+            double score;
+
+            try {
+                score = Double.parseDouble(p[i]);
+
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException(
+                    "score is not a valid float"
+                );
+            }
+
+            if (!Double.isFinite(score)) {
+                throw new IllegalArgumentException(
+                    "score is not a valid float"
+                );
+            }
+
+            values.put(p[i + 1], score);
+        }
+
+        return RedisResponse.integer(
+            redisStore.sortedSetAdd(p[1], values)
+        );
+    }
+
+    private String zrange(String[] p) {
+
+        require(p, 4);
+
+        return RedisResponse.array(
+            redisStore.sortedSetRange(
+                p[1],
+                toInt(p[2]),
+                toInt(p[3])
+            )
+        );
+    }
+
+    private String zcard(String[] p) {
+        require(p, 2);
+
+        return RedisResponse.integer(
+            redisStore.sortedSetCardinality(p[1])
+        );
+    }
+
+
+    // -------------------- VALIDATION HELPERS --------------------
+
+    private static void require(String[] p, int expected) {
+
+        if (p.length != expected) {
+            throw wrongArgs();
+        }
+    }
+
+    private static IllegalArgumentException wrongArgs() {
+
+        return new IllegalArgumentException(
+            "wrong number of arguments"
+        );
+    }
+
+    private static long parseLong(String value) {
+
+        try {
+            return Long.parseLong(value);
+
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                "value is not an integer or out of range"
+            );
+        }
+    }
+
+    private static int toInt(String value) {
+
+        try {
+            return Math.toIntExact(parseLong(value));
+
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException(
+                "value is not an integer or out of range"
+            );
+        }
+    }
+}
+
+================================================================================
+FILE: src/main/java/com/shantanu/redis/ClientHandler.java
+================================================================================
+package com.shantanu.redis;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
+import com.shantanu.redis.command.CommandExecutor;
+import com.shantanu.redis.protocol.RespParser;
+import com.shantanu.redis.pubsub.PubSubBroker;
+import com.shantanu.redis.security.OracleUserService;
+
+public class ClientHandler implements Runnable {
+    private final Socket clientSocket;
+    private final RedisStore redisStore;
+    private final OracleUserService userService;
+    private final RespParser respParser = new RespParser();
+
+    // Standalone compatibility: no Oracle authentication service.
+    public ClientHandler(Socket socket, RedisStore store) {
+        this(socket, store, null);
+    }
+
+    public ClientHandler(
+            Socket socket,
+            RedisStore store,
+            OracleUserService userService) {
+        this.clientSocket = socket;
+        this.redisStore = store;
+        this.userService = userService;
+    }
+
+    @Override
+    public void run() {
+        String thread = Thread.currentThread().getName();
+        PubSubBroker.Client pubSubClient = null;
+
+        try (Socket socket = clientSocket;
+             InputStream input = socket.getInputStream()) {
+
+            socket.setSoTimeout(120_000);
+            pubSubClient = redisStore.pubSubBroker().newClient(socket.getOutputStream());
+            CommandExecutor commandExecutor =
+                new CommandExecutor(redisStore, pubSubClient, userService);
+            commandExecutor.recordConnection();
+
+            while (!socket.isClosed()) {
+                // Pub/Sub connections are intentionally long-lived while subscribed.
+                socket.setSoTimeout(
+                    redisStore.pubSubBroker().isSubscribed(pubSubClient) ? 0 : 120_000
+                );
+                String[] args = respParser.parse(input);
+                if (args == null) break;
+
+                String response = commandExecutor.execute(args);
+                if (!pubSubClient.send(response.getBytes(StandardCharsets.UTF_8))) {
+                    break;
+                }
+            }
+        } catch (IOException e) {
+            System.out.println(thread + " client disconnected/protocol error: " + e.getMessage());
+        } finally {
+            if (pubSubClient != null) {
+                redisStore.pubSubBroker().disconnect(pubSubClient);
+            }
+            System.out.println(thread + " finished");
+        }
+    }
+}
+
+
+================================================================================
+FILE: src/main/java/com/shantanu/redis/api/RedisController.java
+================================================================================
+
+package com.shantanu.redis.api;
+
+import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+
+import com.shantanu.redis.RedisStore;
+import com.shantanu.redis.command.CommandExecutor;
+import com.shantanu.redis.oracle.OracleAuditService;
+
+@RestController
+@RequestMapping("/api")
+@CrossOrigin(origins = "http://localhost:5173")
+public class RedisController {
+    private static final Logger log =
+        LoggerFactory.getLogger(RedisController.class);
+
+
+    private final RedisStore store;
+
+    private final CommandExecutor executor;
+
+    private final ObjectProvider<OracleAuditService> audit;
+
+    private final TcpServerRunner tcpServer;
+
+    public RedisController(
+        RedisStore store,
+        ObjectProvider<OracleAuditService> audit,
+        TcpServerRunner tcpServer
+    ) {
+        this.store = store;
+        this.executor = new CommandExecutor(store);
+        this.audit = audit;
+        this.tcpServer = tcpServer;
+    }
+
+    // -------------------- REQUEST / RESPONSE DTOs --------------------
+
+    public record SetRequest(
+        @NotBlank String key,
+        @NotNull String value,
+        Long ttlSeconds
+    ) {}
+
+    public record ValueResponse(
+        String key,
+        String value,
+        long ttlSeconds
+    ) {}
+
+    public record CommandRequest(
+        @NotNull String[] args
+    ) {}
+
+    // -------------------- HEALTH --------------------
+
+    @GetMapping("/health")
+    public ResponseEntity<Map<String, Object>> health() {
+
+        boolean tcpRunning = tcpServer.isRunning();
+
+        Map<String, Object> health = new LinkedHashMap<>();
+
+        health.put(
+            "status",
+            tcpRunning ? "UP" :
+                tcpServer.getState() == TcpServerRunner.ListenerState.STARTING
+                    ? "STARTING"
+                    : "DOWN"
+        );
+
+        health.put("service", "RedisX");
+
+        health.put("tcpPort", tcpServer.getPort());
+
+        health.put(
+            "tcpStatus",
+            tcpServer.getState().name()
+        );
+
+        if (tcpServer.getFailureReason() != null) {
+            health.put(
+                "tcpError",
+                tcpServer.getFailureReason()
+            );
+        }
+
+        HttpStatus httpStatus = tcpRunning
+            ? HttpStatus.OK
+            : HttpStatus.SERVICE_UNAVAILABLE;
+
+        return ResponseEntity
+            .status(httpStatus)
+            .body(health);
+    }
+
+    // -------------------- STRING KEY OPERATIONS --------------------
+
+    @PutMapping("/keys")
+    public Map<String, String> set(
+        @Valid @RequestBody SetRequest request
+    ) {
+
+        if (request.ttlSeconds() != null) {
+
+            if (request.ttlSeconds() <= 0) {
+                throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "ttlSeconds must be positive"
+                );
+            }
+
+            store.set(
+                request.key(),
+                request.value(),
+                Duration.ofSeconds(request.ttlSeconds())
+            );
+
+        } else {
+
+            store.set(
+                request.key(),
+                request.value()
+            );
+        }
+
+        return Map.of(
+            "status", "OK",
+            "key", request.key()
+        );
+    }
+
+    @GetMapping("/keys/{key}")
+    public ValueResponse get(
+        @PathVariable String key
+    ) {
+
+        String value = store.get(key);
+
+        if (value == null) {
+            throw new ResponseStatusException(
+                HttpStatus.NOT_FOUND,
+                "Key not found or key is not a string"
+            );
+        }
+
+        return new ValueResponse(
+            key,
+            value,
+            store.ttl(key)
+        );
+    }
+
+    @DeleteMapping("/keys/{key}")
+    public Map<String, Boolean> delete(
+        @PathVariable String key
+    ) {
+
+        return Map.of(
+            "deleted",
+            store.delete(key)
+        );
+    }
+
+    // -------------------- KEY BROWSER --------------------
+
+    /**
+     * Returns only string keys and their values.
+     * Existing endpoint retained for backward compatibility.
+     */
+    @GetMapping("/keys")
+    public Map<String, String> keys() {
+
+        return store.snapshot();
+    }
+
+    /**
+     * Returns metadata for all keys:
+     * type and TTL.
+     */
+    @GetMapping("/key-details")
+    public Map<String, Object> keyDetails() {
+
+        return store.keyDetails();
+    }
+
+    /**
+     * Returns complete details for all five data types:
+     * string, list, hash, set and sorted set.
+     *
+     * Each key includes:
+     * type, value and ttlSeconds.
+     */
+    @GetMapping("/key-details/full")
+    public Map<String, Object> keyDetailsWithValues() {
+
+        return store.keyDetailsWithValues();
+    }
+
+    // -------------------- STATISTICS --------------------
+
+    @GetMapping("/stats")
+    public Map<String, Object> stats() {
+
+        return Map.of(
+            "keyCount",
+            store.size(),
+
+            "engine",
+            "in-memory + JSON snapshot persistence",
+
+            "protocol",
+            "RESP2",
+
+            "dataTypes",
+            new String[]{
+                "string",
+                "list",
+                "hash",
+                "set",
+                "zset"
+            }
+        );
+    }
+
+    // -------------------- METRICS --------------------
+
+    @GetMapping("/metrics")
+    public Map<String, Object> metrics() {
+
+        return store.metrics();
+    }
+
+    // -------------------- COMMAND EXECUTION --------------------
+
+    @PostMapping("/commands")
+    public Map<String, String> command(
+        @Valid @RequestBody CommandRequest request
+    ) {
+
+        if (
+            request.args() == null ||
+            request.args().length == 0
+        ) {
+
+            throw new ResponseStatusException(
+                HttpStatus.BAD_REQUEST,
+                "args must not be empty"
+            );
+        }
+
+        String response = executor.execute(request.args());
+
+        // Optional Oracle audit integration
+        audit.ifAvailable(a -> {
+
+            try {
+
+                a.record(
+                    request.args()[0].toUpperCase(Locale.ROOT)
+                );
+
+            } catch (Exception ex) {
+
+                log.error(
+                    "Oracle audit write failed; Redis command completed but audit record was not persisted",
+                    ex
+                );
+            }
+        });
+
+        return Map.of(
+            "response",
+            response
+        );
+    }
+
+    // -------------------- DATABASE OPERATIONS --------------------
+
+    @DeleteMapping("/database")
+    public Map<String, String> flush() {
+
+        store.clear();
+
+        return Map.of(
+            "status",
+            "OK"
+        );
+    }
+}
+
+
+================================================================================
+FILE: src/main/java/com/shantanu/redis/command/CommandExecutor.java
+================================================================================
+package com.shantanu.redis.command;
+
+import java.time.Duration;
+import java.util.*;
+
+import com.shantanu.redis.RedisStore;
+import com.shantanu.redis.response.RedisResponse;
+import com.shantanu.redis.pubsub.PubSubBroker;
+import com.shantanu.redis.security.OracleUserService;
+import org.springframework.dao.DataAccessException;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.http.HttpStatus;
+
+/**
+ * Executes the RedisX-supported RESP command subset.
+ */
+public class CommandExecutor {
+
+    private final RedisStore redisStore;
+    private final PubSubBroker.Client pubSubClient;
+    private final OracleUserService userService;
+    private OracleUserService.TcpIdentity authenticatedUser;
+    private final List<String[]> transactionQueue = new ArrayList<>();
+    private boolean inTransaction;
+    private boolean transactionFailed;
+    private final Map<String, Long> watchedKeyVersions = new LinkedHashMap<>();
+    private Long watchedFlushVersion;
+
+    public CommandExecutor(RedisStore redisStore) {
+        this(redisStore, null, null);
+    }
+
+    public CommandExecutor(RedisStore redisStore, PubSubBroker.Client pubSubClient) {
+        this(redisStore, pubSubClient, null);
+    }
+
+    public CommandExecutor(
+            RedisStore redisStore,
+            PubSubBroker.Client pubSubClient,
+            OracleUserService userService) {
+        this.redisStore = Objects.requireNonNull(redisStore, "redisStore");
+        this.pubSubClient = pubSubClient;
+        this.userService = userService;
+    }
+
+    /**
+     * Authenticate this TCP connection against the Oracle-backed user store.
+     * Authentication state belongs to this CommandExecutor instance only.
+     */
+    private String authenticate(String[] p) {
+        if (p.length != 3) {
+            authenticatedUser = null;
+            return RedisResponse.error("wrong number of arguments");
+        }
+
+        // A failed re-authentication must never retain the previous identity.
+        authenticatedUser = null;
+
+        try {
+            authenticatedUser = userService.authenticateTcp(p[1], p[2]);
+            return RedisResponse.simpleString("OK");
+        } catch (ResponseStatusException e) {
+            if (e.getStatusCode() == HttpStatus.UNAUTHORIZED) {
+                return RedisResponse.error("invalid username or password");
+            }
+            return RedisResponse.error("authentication failed");
+        } catch (DataAccessException e) {
+            // Do not disguise database outages as bad credentials.
+            return RedisResponse.error("authentication service unavailable");
+        }
+    }
+
+    /** Standalone mode has no Oracle identity and retains its existing access. */
+    private boolean isAdmin() {
+        return userService == null
+            || (authenticatedUser != null
+                && "ADMIN".equalsIgnoreCase(authenticatedUser.role()));
+    }
+
+    public void recordConnection() {
+        redisStore.recordConnection();
+    }
+
+    public String execute(String[] p) {
+
+        if (p == null || p.length == 0) {
+            return RedisResponse.error("empty command");
+        }
+
+        redisStore.recordCommand();
+
+        String c = p[0].toUpperCase(Locale.ROOT);
+
+        // AUTH is the only command accepted before authentication in Oracle mode.
+        if (userService != null && !"AUTH".equals(c) && authenticatedUser == null) {
+            return RedisResponse.error("NOAUTH Authentication required.");
+        }
+
+        if ("AUTH".equals(c)) {
+            if (inTransaction) {
+                return RedisResponse.error("AUTH is not allowed inside MULTI");
+            }
+            return authenticate(p);
+        }
+
+        // Reject unauthorized destructive commands at queue time and poison MULTI.
+        if (inTransaction && "FLUSHDB".equals(c) && !isAdmin()) {
+            transactionFailed = true;
+            return RedisResponse.error("NOPERM Administrator permission required.");
+        }
+
+        // Transaction-control commands are handled by this connection's executor.
+        switch (c) {
+            case "SUBSCRIBE":
+                if (inTransaction) return RedisResponse.error("SUBSCRIBE inside MULTI is not allowed");
+                return subscribe(p);
+            case "UNSUBSCRIBE":
+                if (inTransaction) return RedisResponse.error("UNSUBSCRIBE inside MULTI is not allowed");
+                return unsubscribe(p);
+            case "WATCH":
+                if (p.length < 2) {
+                    return RedisResponse.error("wrong number of arguments");
+                }
+                if (inTransaction) {
+                    return RedisResponse.error("WATCH inside MULTI is not allowed");
+                }
+                RedisStore.WatchState newlyWatched =
+                    redisStore.captureWatchState(Arrays.asList(p).subList(1, p.length));
+                if (watchedFlushVersion == null) {
+                    watchedFlushVersion = newlyWatched.flushVersion();
+                }
+                watchedKeyVersions.putAll(newlyWatched.keyVersions());
+                return RedisResponse.simpleString("OK");
+
+            case "UNWATCH":
+                if (p.length != 1) {
+                    return RedisResponse.error("wrong number of arguments");
+                }
+                clearWatchState();
+                return RedisResponse.simpleString("OK");
+
+            case "MULTI":
+                if (p.length != 1) {
+                    return RedisResponse.error("wrong number of arguments");
+                }
+                if (inTransaction) {
+                    return RedisResponse.error("MULTI calls can not be nested");
+                }
+                inTransaction = true;
+                transactionFailed = false;
+                transactionQueue.clear();
+                return RedisResponse.simpleString("OK");
+
+            case "DISCARD":
+                if (p.length != 1) {
+                    return RedisResponse.error("wrong number of arguments");
+                }
+                if (!inTransaction) {
+                    return RedisResponse.error("DISCARD without MULTI");
+                }
+                transactionQueue.clear();
+                inTransaction = false;
+                transactionFailed = false;
+                clearWatchState();
+                return RedisResponse.simpleString("OK");
+
+            case "EXEC":
+                if (p.length != 1) {
+                    return RedisResponse.error("wrong number of arguments");
+                }
+                if (!inTransaction) {
+                    return RedisResponse.error("EXEC without MULTI");
+                }
+                if (transactionFailed) {
+                    transactionQueue.clear();
+                    inTransaction = false;
+                    transactionFailed = false;
+                    clearWatchState();
+                    return RedisResponse.error(
+                        "EXECABORT Transaction discarded because of previous errors."
+                    );
+                }
+                return executeTransaction();
+            default:
+                break;
+        }
+
+        if (inTransaction) {
+            transactionQueue.add(p.clone());
+            return RedisResponse.simpleString("QUEUED");
+        }
+
+        return executeDirect(p);
+    }
+
+    private String executeTransaction() {
+        List<String[]> queued = new ArrayList<>(transactionQueue);
+        transactionQueue.clear();
+        inTransaction = false;
+        transactionFailed = false;
+
+        RedisStore.WatchState watchState = watchedFlushVersion == null
+            ? null
+            : new RedisStore.WatchState(
+                watchedFlushVersion,
+                new LinkedHashMap<>(watchedKeyVersions)
+            );
+        clearWatchState();
+
+        return redisStore.executeAtomically(() -> {
+            if (watchState != null && redisStore.hasWatchChanges(watchState)) {
+                // RESP2 null array: EXEC was aborted because a watched key changed.
+                return "*-1\r\n";
+            }
+
+            List<String> responses = new ArrayList<>(queued.size());
+            for (String[] command : queued) {
+                responses.add(executeDirect(command));
+            }
+            return RedisResponse.arrayOfRawResponses(responses);
+        });
+    }
+
+    private void clearWatchState() {
+        watchedKeyVersions.clear();
+        watchedFlushVersion = null;
+    }
+
+    /**
+     * Executes a regular command without recording it again. This is used by
+     * EXEC so each submitted command contributes to metrics only once.
+     */
+    private String executeDirect(String[] p) {
+        String c = p[0].toUpperCase(Locale.ROOT);
+
+        try {
+            return switch (c) {
+
+                // -------------------- CONNECTION --------------------
+
+                case "PING" -> {
+                    if (p.length == 1) {
+                        yield RedisResponse.simpleString("PONG");
+                    }
+
+                    if (p.length == 2) {
+                        yield RedisResponse.bulkString(p[1]);
+                    }
+
+                    throw wrongArgs();
+                }
+
+                case "PUBLISH" -> publish(p);
+
+                // -------------------- STRING COMMANDS --------------------
+
+                case "SET" -> set(p);
+
+                case "GET" -> {
+                    require(p, 2);
+
+                    String value = redisStore.get(p[1]);
+
+                    yield value == null
+                        ? RedisResponse.nullBulkString()
+                        : RedisResponse.bulkString(value);
+                }
+
+                case "GETSET" -> getSet(p);
+
+                case "MSET" -> multiSet(p);
+
+                case "MGET" -> multiGet(p);
+
+                case "TYPE" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.simpleString(
+                        redisStore.typeOf(p[1])
+                    );
+                }
+
+                case "STRLEN" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.integer(
+                        redisStore.stringLength(p[1])
+                    );
+                }
+
+                case "APPEND" -> {
+                    require(p, 3);
+
+                    yield RedisResponse.integer(
+                        redisStore.append(p[1], p[2])
+                    );
+                }
+
+                case "INCR" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.integer(
+                        redisStore.increment(p[1])
+                    );
+                }
+
+                case "DECR" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.integer(
+                        redisStore.decrement(p[1])
+                    );
+                }
+
+                // -------------------- KEY COMMANDS --------------------
+
+                case "DEL" -> del(p);
+
+                case "EXISTS" -> {
+                    if (p.length < 2) {
+                        throw wrongArgs();
+                    }
+
+                    long count = 0;
+
+                    for (int i = 1; i < p.length; i++) {
+                        if (redisStore.exists(p[i])) {
+                            count++;
+                        }
+                    }
+
+                    yield RedisResponse.integer(count);
+                }
+
+                case "RENAME" -> {
+                    require(p, 3);
+
+                    redisStore.rename(p[1], p[2]);
+
+                    yield RedisResponse.simpleString("OK");
+                }
+
+                case "RENAMENX" -> {
+                    require(p, 3);
+
+                    yield RedisResponse.integer(
+                        redisStore.renameIfAbsent(p[1], p[2]) ? 1 : 0
+                    );
+                }
+
+                case "KEYS" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.array(
+                        redisStore.keys(p[1])
+                    );
+                }
+
+                case "EXPIRE" -> {
+                    require(p, 3);
+
+                    yield RedisResponse.integer(
+                        redisStore.expire(
+                            p[1],
+                            Duration.ofSeconds(parseLong(p[2]))
+                        ) ? 1 : 0
+                    );
+                }
+
+                case "TTL" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.integer(
+                        redisStore.ttl(p[1])
+                    );
+                }
+
+                case "PERSIST" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.integer(
+                        redisStore.persistKey(p[1]) ? 1 : 0
+                    );
+                }
+
+                case "DBSIZE" -> {
+                    require(p, 1);
+
+                    yield RedisResponse.integer(
+                        redisStore.size()
+                    );
+                }
+
+                case "FLUSHDB" -> {
+                    require(p, 1);
+                    if (!isAdmin()) {
+                        yield RedisResponse.error("NOPERM Administrator permission required.");
+                    }
+
+                    redisStore.clear();
+
+                    yield RedisResponse.simpleString("OK");
+                }
+
+                // -------------------- LIST COMMANDS --------------------
+
+                case "LPUSH" -> listPush(p, true);
+
+                case "RPUSH" -> listPush(p, false);
+
+                case "LPOP" -> listPop(p, true);
+
+                case "RPOP" -> listPop(p, false);
+
+                case "LRANGE" -> listRange(p);
+
+                case "LLEN" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.integer(
+                        redisStore.listLength(p[1])
+                    );
+                }
+
+                // -------------------- HASH COMMANDS --------------------
+
+                case "HSET" -> hashSet(p);
+
+                case "HGET" -> {
+                    require(p, 3);
+
+                    String value = redisStore.hashGet(p[1], p[2]);
+
+                    yield value == null
+                        ? RedisResponse.nullBulkString()
+                        : RedisResponse.bulkString(value);
+                }
+
+                case "HGETALL" -> {
+                    require(p, 2);
+
+                    List<String> result = new ArrayList<>();
+
+                    redisStore.hashGetAll(p[1]).forEach((key, value) -> {
+                        result.add(key);
+                        result.add(value);
+                    });
+
+                    yield RedisResponse.array(result);
+                }
+
+                // -------------------- SET COMMANDS --------------------
+
+                case "SADD" -> setAdd(p);
+
+                case "SREM" -> setRemove(p);
+
+                case "SCARD" -> scard(p);
+
+                case "SMEMBERS" -> {
+                    require(p, 2);
+
+                    yield RedisResponse.array(
+                        redisStore.setMembers(p[1])
+                    );
+                }
+
+                // -------------------- SORTED SET COMMANDS --------------------
+
+                case "ZADD" -> zadd(p);
+
+                case "ZRANGE" -> zrange(p);
+
+                case "ZCARD" -> zcard(p);
+
+                // -------------------- UNKNOWN COMMAND --------------------
+
+                default -> RedisResponse.error("unknown command");
+            };
+
+        } catch (IllegalArgumentException e) {
+            return RedisResponse.error(e.getMessage());
+
+        } catch (ArithmeticException e) {
+            return RedisResponse.error(
+                "value is not an integer or out of range"
+            );
+
+        } catch (IllegalStateException e) {
+            return RedisResponse.error(
+                "storage error: " + e.getMessage()
+            );
+        }
+    }
+
+    // -------------------- PUB/SUB HELPERS --------------------
+
+    private String subscribe(String[] p) {
+        if (p.length < 2) throw wrongArgs();
+        if (pubSubClient == null) return RedisResponse.error("Pub/Sub is only available over TCP");
+        List<String> frames = new ArrayList<>();
+        for (int i = 1; i < p.length; i++) {
+            int count = redisStore.pubSubBroker().subscribe(pubSubClient, p[i]);
+            frames.add(new String(PubSubBroker.encodeArray(
+                Arrays.asList("subscribe", p[i], count)
+            ), java.nio.charset.StandardCharsets.UTF_8));
+        }
+        return String.join("", frames);
+    }
+
+    private String unsubscribe(String[] p) {
+        if (pubSubClient == null) return RedisResponse.error("Pub/Sub is only available over TCP");
+        List<String> channels = p.length == 1
+            ? redisStore.pubSubBroker().unsubscribeAll(pubSubClient)
+            : Arrays.asList(p).subList(1, p.length);
+        if (channels.isEmpty()) {
+            return new String(PubSubBroker.encodeArray(
+                Arrays.asList("unsubscribe", null, 0)
+            ), java.nio.charset.StandardCharsets.UTF_8);
+        }
+        List<String> frames = new ArrayList<>();
+        for (String channel : channels) {
+            int count = redisStore.pubSubBroker().unsubscribe(pubSubClient, channel);
+            frames.add(new String(PubSubBroker.encodeArray(
+                Arrays.asList("unsubscribe", channel, count)
+            ), java.nio.charset.StandardCharsets.UTF_8));
+        }
+        return String.join("", frames);
+    }
+
+    private String publish(String[] p) {
+        require(p, 3);
+        int receivers = redisStore.pubSubBroker().publish(p[1], p[2]);
+        return RedisResponse.integer(receivers);
+    }
+
+    // -------------------- STRING HELPERS --------------------
+
+    private String set(String[] p) {
+
+        if (p.length != 3 && p.length != 5) {
+            throw wrongArgs();
+        }
+
+        if (p.length == 3) {
+            redisStore.set(p[1], p[2]);
+
+        } else {
+            if (!p[3].equalsIgnoreCase("EX")) {
+                return RedisResponse.error("syntax error");
+            }
+
+            long seconds = parseLong(p[4]);
+
+            if (seconds <= 0) {
+                return RedisResponse.error("invalid expire time");
+            }
+
+            redisStore.set(
+                p[1],
+                p[2],
+                Duration.ofSeconds(seconds)
+            );
+        }
+
+        return RedisResponse.simpleString("OK");
+    }
+
+    private String getSet(String[] p) {
+
+        require(p, 3);
+
+        String previous = redisStore.getSet(p[1], p[2]);
+
+        return previous == null
+            ? RedisResponse.nullBulkString()
+            : RedisResponse.bulkString(previous);
+    }
+
+    private String multiSet(String[] p) {
+
+        if (p.length < 3 || p.length % 2 == 0) {
+            throw wrongArgs();
+        }
+
+        Map<String, String> values = new LinkedHashMap<>();
+
+        for (int i = 1; i < p.length; i += 2) {
+            values.put(p[i], p[i + 1]);
+        }
+
+        redisStore.multiSet(values);
+
+        return RedisResponse.simpleString("OK");
+    }
+
+    private String multiGet(String[] p) {
+
+        if (p.length < 2) {
+            throw wrongArgs();
+        }
+
+        List<String> keys = Arrays.asList(p).subList(1, p.length);
+
+        List<String> values = redisStore.multiGet(keys);
+
+        return RedisResponse.array(values);
+    }
+
+    // -------------------- KEY HELPERS --------------------
+
+    private String del(String[] p) {
+
+        if (p.length < 2) {
+            throw wrongArgs();
+        }
+
+        long count = 0;
+
+        for (int i = 1; i < p.length; i++) {
+            if (redisStore.delete(p[i])) {
+                count++;
+            }
+        }
+
+        return RedisResponse.integer(count);
+    }
+
+    // -------------------- LIST HELPERS --------------------
+
+    private String listPush(String[] p, boolean left) {
+
+        if (p.length < 3) {
+            throw wrongArgs();
+        }
+
+        return RedisResponse.integer(
+            redisStore.listPush(
+                p[1],
+                left,
+                Arrays.asList(p).subList(2, p.length)
+            )
+        );
+    }
+
+    private String listPop(String[] p, boolean left) {
+
+        require(p, 2);
+
+        String value = redisStore.listPop(p[1], left);
+
+        return value == null
+            ? RedisResponse.nullBulkString()
+            : RedisResponse.bulkString(value);
+    }
+
+    private String listRange(String[] p) {
+
+        require(p, 4);
+
+        return RedisResponse.array(
+            redisStore.listRange(
+                p[1],
+                toInt(p[2]),
+                toInt(p[3])
+            )
+        );
+    }
+
+    // -------------------- HASH HELPERS --------------------
+
+    private String hashSet(String[] p) {
+
+        if (p.length < 4 || p.length % 2 != 0) {
+            throw wrongArgs();
+        }
+
+        Map<String, String> values = new LinkedHashMap<>();
+
+        for (int i = 2; i < p.length; i += 2) {
+            values.put(p[i], p[i + 1]);
+        }
+
+        return RedisResponse.integer(
+            redisStore.hashSet(p[1], values)
+        );
+    }
+
+    // -------------------- SET HELPERS --------------------
+
+    private String setAdd(String[] p) {
+
+        if (p.length < 3) {
+            throw wrongArgs();
+        }
+
+        return RedisResponse.integer(
+            redisStore.setAdd(
+                p[1],
+                Arrays.asList(p).subList(2, p.length)
+            )
+        );
+    }
+
+    private String setRemove(String[] p) {
+
+        if (p.length < 3) {
+            throw wrongArgs();
+        }
+
+        return RedisResponse.integer(
+            redisStore.setRemove(
+                p[1],
+                Arrays.asList(p).subList(2, p.length)
+            )
+        );
+    }
+
+    private String scard(String[] p) {
+        require(p, 2);
+        return RedisResponse.integer(
+            redisStore.setCardinality(p[1])
+        );
+    }
+
+    // -------------------- SORTED SET HELPERS --------------------
+
+    private String zadd(String[] p) {
+
+        if (p.length < 4 || p.length % 2 != 0) {
+            throw wrongArgs();
+        }
+
+        Map<String, Double> values = new LinkedHashMap<>();
+
+        for (int i = 2; i < p.length; i += 2) {
+
+            double score;
+
+            try {
+                score = Double.parseDouble(p[i]);
+
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException(
+                    "score is not a valid float"
+                );
+            }
+
+            if (!Double.isFinite(score)) {
+                throw new IllegalArgumentException(
+                    "score is not a valid float"
+                );
+            }
+
+            values.put(p[i + 1], score);
+        }
+
+        return RedisResponse.integer(
+            redisStore.sortedSetAdd(p[1], values)
+        );
+    }
+
+    private String zrange(String[] p) {
+
+        require(p, 4);
+
+        return RedisResponse.array(
+            redisStore.sortedSetRange(
+                p[1],
+                toInt(p[2]),
+                toInt(p[3])
+            )
+        );
+    }
+
+    private String zcard(String[] p) {
+        require(p, 2);
+
+        return RedisResponse.integer(
+            redisStore.sortedSetCardinality(p[1])
+        );
+    }
+
+
+    // -------------------- VALIDATION HELPERS --------------------
+
+    private static void require(String[] p, int expected) {
+
+        if (p.length != expected) {
+            throw wrongArgs();
+        }
+    }
+
+    private static IllegalArgumentException wrongArgs() {
+
+        return new IllegalArgumentException(
+            "wrong number of arguments"
+        );
+    }
+
+    private static long parseLong(String value) {
+
+        try {
+            return Long.parseLong(value);
+
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                "value is not an integer or out of range"
+            );
+        }
+    }
+
+    private static int toInt(String value) {
+
+        try {
+            return Math.toIntExact(parseLong(value));
+
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException(
+                "value is not an integer or out of range"
+            );
+        }
+    }
+}
+
+================================================================================
+FILE: src/test/java/com/shantanu/redis/command/CommandExecutorTest.java
+================================================================================
+package com.shantanu.redis.command;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import com.shantanu.redis.RedisStore;
+
+class CommandExecutorTest {
+
+    private CommandExecutor executor;
+
+    @BeforeEach
+    void setUp() {
+        RedisStore store = new RedisStore();
+        executor = new CommandExecutor(store);
+    }
+
+    // -------------------- STRING COMMAND TESTS --------------------
+
+    @Test
+    void testGetSet() {
+        assertEquals(
+            "$-1\r\n",
+            executor.execute(new String[]{"GETSET", "city", "Hyderabad"})
+        );
+
+        assertEquals(
+            "$9\r\nHyderabad\r\n",
+            executor.execute(new String[]{"GET", "city"})
+        );
+
+        assertEquals(
+            "$9\r\nHyderabad\r\n",
+            executor.execute(new String[]{"GETSET", "city", "Mumbai"})
+        );
+
+        assertEquals(
+            "$6\r\nMumbai\r\n",
+            executor.execute(new String[]{"GET", "city"})
+        );
+    }
+
+    @Test
+    void testMultiSetAndMultiGet() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{
+                "MSET",
+                "name", "Shantanu",
+                "city", "Hyderabad",
+                "language", "Java"
+            })
+        );
+
+        assertEquals(
+            "*3\r\n"
+                + "$8\r\nShantanu\r\n"
+                + "$9\r\nHyderabad\r\n"
+                + "$4\r\nJava\r\n",
+            executor.execute(new String[]{
+                "MGET", "name", "city", "language"
+            })
+        );
+    }
+
+    @Test
+    void testTypeAndStrlen() {
+        executor.execute(new String[]{"SET", "name", "Shantanu"});
+
+        assertEquals(
+            "+string\r\n",
+            executor.execute(new String[]{"TYPE", "name"})
+        );
+
+        assertEquals(
+            ":8\r\n",
+            executor.execute(new String[]{"STRLEN", "name"})
+        );
+
+        assertEquals(
+            "+none\r\n",
+            executor.execute(new String[]{"TYPE", "missing"})
+        );
+
+        assertEquals(
+            ":0\r\n",
+            executor.execute(new String[]{"STRLEN", "missing"})
+        );
+    }
+
+    @Test
+    void testAppend() {
+        executor.execute(new String[]{"SET", "message", "Hello"});
+
+        assertEquals(
+            ":11\r\n",
+            executor.execute(new String[]{
+                "APPEND", "message", " World"
+            })
+        );
+
+        assertEquals(
+            "$11\r\nHello World\r\n",
+            executor.execute(new String[]{"GET", "message"})
+        );
+    }
+
+    @Test
+    void testIncrementAndDecrement() {
+        assertEquals(
+            ":1\r\n",
+            executor.execute(new String[]{"INCR", "counter"})
+        );
+
+        assertEquals(
+            ":2\r\n",
+            executor.execute(new String[]{"INCR", "counter"})
+        );
+
+        assertEquals(
+            ":1\r\n",
+            executor.execute(new String[]{"DECR", "counter"})
+        );
+
+        assertEquals(
+            "$1\r\n1\r\n",
+            executor.execute(new String[]{"GET", "counter"})
+        );
+    }
+
+    // -------------------- KEY COMMAND TESTS --------------------
+
+    @Test
+    void testRename() {
+        executor.execute(new String[]{"SET", "oldkey", "RedisX"});
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{
+                "RENAME", "oldkey", "newkey"
+            })
+        );
+
+        assertEquals(
+            "$-1\r\n",
+            executor.execute(new String[]{"GET", "oldkey"})
+        );
+
+        assertEquals(
+            "$6\r\nRedisX\r\n",
+            executor.execute(new String[]{"GET", "newkey"})
+        );
+    }
+
+    @Test
+    void testRenameNx() {
+        executor.execute(new String[]{"SET", "source", "One"});
+        executor.execute(new String[]{"SET", "destination", "Two"});
+
+        assertEquals(
+            ":0\r\n",
+            executor.execute(new String[]{
+                "RENAMENX", "source", "destination"
+            })
+        );
+
+        assertEquals(
+            "$3\r\nOne\r\n",
+            executor.execute(new String[]{"GET", "source"})
+        );
+
+        assertEquals(
+            "$3\r\nTwo\r\n",
+            executor.execute(new String[]{"GET", "destination"})
+        );
+    }
+
+    @Test
+    void testKeys() {
+        executor.execute(new String[]{"SET", "user:1", "A"});
+        executor.execute(new String[]{"SET", "user:2", "B"});
+        executor.execute(new String[]{"SET", "product:1", "C"});
+
+        assertEquals(
+            "*2\r\n"
+                + "$6\r\nuser:1\r\n"
+                + "$6\r\nuser:2\r\n",
+            executor.execute(new String[]{"KEYS", "user:*"})
+        );
+    }
+
+    // -------------------- LIST COMMAND TEST --------------------
+
+    @Test
+    void testListLength() {
+        executor.execute(new String[]{
+            "RPUSH", "fruits", "Apple", "Banana"
+        });
+
+        assertEquals(
+            ":2\r\n",
+            executor.execute(new String[]{"LLEN", "fruits"})
+        );
+
+        assertEquals(
+            ":0\r\n",
+            executor.execute(new String[]{"LLEN", "missing"})
+        );
+    }
+}
+
+================================================================================
+FILE: src/test/java/com/shantanu/redis/command/CoreStringCommandTest.java
+================================================================================
+
+package com.shantanu.redis.command;
+
+import com.shantanu.redis.RedisStore;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class CoreStringCommandTest {
+
+    private CommandExecutor executor;
+
+    @BeforeEach
+    void setUp() {
+        executor = new CommandExecutor(new RedisStore());
+    }
+
+    @Test
+    void typeReturnsCorrectTypeAndNoneForMissingKey() {
+        executor.execute(new String[]{"SET", "name", "Shantanu"});
+
+        assertEquals("+string\r\n",
+            executor.execute(new String[]{"TYPE", "name"}));
+
+        assertEquals("+none\r\n",
+            executor.execute(new String[]{"TYPE", "missing"}));
+    }
+
+    @Test
+    void strlenReturnsUtf8ByteLengthAndZeroForMissingKey() {
+        executor.execute(new String[]{"SET", "city", "Hyderabad"});
+
+        assertEquals(":9\r\n",
+            executor.execute(new String[]{"STRLEN", "city"}));
+
+        assertEquals(":0\r\n",
+            executor.execute(new String[]{"STRLEN", "missing"}));
+
+        executor.execute(new String[]{"SET", "unicode", "é"});
+
+        assertEquals(":2\r\n",
+            executor.execute(new String[]{"STRLEN", "unicode"}));
+    }
+
+    @Test
+    void appendUpdatesExistingValueAndCreatesMissingKey() {
+        executor.execute(new String[]{"SET", "city", "Hyd"});
+
+        assertEquals(":9\r\n",
+            executor.execute(new String[]{"APPEND", "city", "erabad"}));
+
+        assertEquals("$9\r\nHyderabad\r\n",
+            executor.execute(new String[]{"GET", "city"}));
+
+        assertEquals(":5\r\n",
+            executor.execute(new String[]{"APPEND", "newkey", "Hello"}));
+
+        assertEquals("$5\r\nHello\r\n",
+            executor.execute(new String[]{"GET", "newkey"}));
+    }
+
+    @Test
+    void incrementAndDecrementWorkForExistingAndMissingKeys() {
+        assertEquals(":1\r\n",
+            executor.execute(new String[]{"INCR", "counter"}));
+
+        assertEquals(":2\r\n",
+            executor.execute(new String[]{"INCR", "counter"}));
+
+        assertEquals(":1\r\n",
+            executor.execute(new String[]{"DECR", "counter"}));
+
+        assertEquals("$1\r\n1\r\n",
+            executor.execute(new String[]{"GET", "counter"}));
+
+        assertEquals(":-1\r\n",
+            executor.execute(new String[]{"DECR", "negative"}));
+    }
+
+    @Test
+    void integerCommandsRejectInvalidValuesAndOverflow() {
+        executor.execute(new String[]{"SET", "invalid", "hello"});
+
+        assertTrue(executor.execute(
+            new String[]{"INCR", "invalid"}).startsWith("-ERR "));
+
+        executor.execute(new String[]{
+            "SET", "maximum", "9223372036854775807"
+        });
+
+        assertTrue(executor.execute(
+            new String[]{"INCR", "maximum"}).startsWith("-ERR "));
+
+        executor.execute(new String[]{
+            "SET", "minimum", "-9223372036854775808"
+        });
+
+        assertTrue(executor.execute(
+            new String[]{"DECR", "minimum"}).startsWith("-ERR "));
+    }
+
+    @Test
+    void failedIntegerOperationsDoNotModifyStoredValues() {
+
+        executor.execute(new String[]{"SET", "invalid", "hello"});
+
+        executor.execute(new String[]{
+            "SET", "maximum", "9223372036854775807"
+        });
+
+        executor.execute(new String[]{
+            "SET", "minimum", "-9223372036854775808"
+        });
+
+        // Invalid integer must not change the original value
+        assertTrue(executor.execute(
+            new String[]{"INCR", "invalid"}
+        ).startsWith("-ERR "));
+
+        assertEquals("$5\r\nhello\r\n",
+            executor.execute(new String[]{"GET", "invalid"}));
+
+        // INCR overflow must not change Long.MAX_VALUE
+        assertTrue(executor.execute(
+            new String[]{"INCR", "maximum"}
+        ).startsWith("-ERR "));
+
+        assertEquals("$19\r\n9223372036854775807\r\n",
+            executor.execute(new String[]{"GET", "maximum"}));
+
+        // DECR underflow must not change Long.MIN_VALUE
+        assertTrue(executor.execute(
+            new String[]{"DECR", "minimum"}
+        ).startsWith("-ERR "));
+
+        assertEquals("$20\r\n-9223372036854775808\r\n",
+            executor.execute(new String[]{"GET", "minimum"}));
+    }
+
+    @Test
+    void stringCommandsRejectWrongTypes() {
+        executor.execute(new String[]{"RPUSH", "items", "Java"});
+
+        assertTrue(executor.execute(
+            new String[]{"STRLEN", "items"}).startsWith("-ERR "));
+
+        assertTrue(executor.execute(
+            new String[]{"APPEND", "items", "Redis"}).startsWith("-ERR "));
+
+        assertTrue(executor.execute(
+            new String[]{"INCR", "items"}).startsWith("-ERR "));
+    }
+
+    @Test
+    void commandsValidateArgumentCounts() {
+        assertTrue(executor.execute(
+            new String[]{"TYPE"}).startsWith("-ERR "));
+
+        assertTrue(executor.execute(
+            new String[]{"STRLEN"}).startsWith("-ERR "));
+
+        assertTrue(executor.execute(
+            new String[]{"APPEND", "key"}).startsWith("-ERR "));
+
+        assertTrue(executor.execute(
+            new String[]{"INCR", "key", "extra"}).startsWith("-ERR "));
+
+        assertTrue(executor.execute(
+            new String[]{"DECR", "key", "extra"}).startsWith("-ERR "));
+    }
+
+    @Test
+    void appendIncrementAndDecrementPreserveExistingTTL() {
+
+        // APPEND must preserve TTL
+        executor.execute(
+            new String[]{"SET", "append_ttl", "Hello", "EX", "60"}
+        );
+
+        executor.execute(
+            new String[]{"APPEND", "append_ttl", " World"}
+        );
+
+        long appendTtl = getTtl("append_ttl");
+
+        assertTrue(
+            appendTtl > 0 && appendTtl <= 60,
+            "APPEND should preserve the existing TTL"
+        );
+
+        // INCR must preserve TTL
+        executor.execute(
+            new String[]{"SET", "incr_ttl", "10", "EX", "60"}
+        );
+
+        executor.execute(
+            new String[]{"INCR", "incr_ttl"}
+        );
+
+        long incrTtl = getTtl("incr_ttl");
+
+        assertTrue(
+            incrTtl > 0 && incrTtl <= 60,
+            "INCR should preserve the existing TTL"
+        );
+
+        // DECR must preserve TTL
+        executor.execute(
+            new String[]{"SET", "decr_ttl", "10", "EX", "60"}
+        );
+
+        executor.execute(
+            new String[]{"DECR", "decr_ttl"}
+        );
+
+        long decrTtl = getTtl("decr_ttl");
+
+        assertTrue(
+            decrTtl > 0 && decrTtl <= 60,
+            "DECR should preserve the existing TTL"
+        );
+    }
+
+    private long getTtl(String key) {
+        String response = executor.execute(
+            new String[]{"TTL", key}
+        );
+
+        return Long.parseLong(
+            response.substring(1).trim()
+        );
+    }
+}
+
+
+================================================================================
+FILE: src/test/java/com/shantanu/redis/command/ExtendedCommandExecutorTest.java
+================================================================================
+
+package com.shantanu.redis.command;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import org.junit.jupiter.api.Test;
+
+import com.shantanu.redis.RedisStore;
+
+class ExtendedCommandExecutorTest {
+
+    private final RedisStore store = new RedisStore();
+    private final CommandExecutor e = new CommandExecutor(store);
+
+    // ---------------- LIST TESTS ----------------
+
+    @Test
+    void supportsLists() {
+        assertEquals(
+                ":2\r\n",
+                e.execute(new String[]{"RPUSH", "q", "a", "b"})
+        );
+
+        assertEquals(
+                "*2\r\n$1\r\na\r\n$1\r\nb\r\n",
+                e.execute(new String[]{"LRANGE", "q", "0", "-1"})
+        );
+    }
+
+    // ---------------- HASH TESTS ----------------
+
+    @Test
+    void supportsHashes() {
+        assertEquals(
+                ":1\r\n",
+                e.execute(new String[]{"HSET", "h", "name", "Ada"})
+        );
+
+        assertEquals(
+                "$3\r\nAda\r\n",
+                e.execute(new String[]{"HGET", "h", "name"})
+        );
+    }
+
+    // ---------------- SET TESTS ----------------
+
+    @Test
+    void supportsSets() {
+        assertEquals(
+                ":2\r\n",
+                e.execute(new String[]{"SADD", "s", "a", "b", "a"})
+        );
+
+        assertEquals(
+                ":1\r\n",
+                e.execute(new String[]{"SREM", "s", "a"})
+        );
+    }
+
+    @Test
+    void scardReturnsCorrectMemberCount() {
+        e.execute(new String[]{"SADD", "scard1", "Java", "Python", "React"});
+        assertEquals(":3\r\n", e.execute(new String[]{"SCARD", "scard1"}));
+    }
+
+    @Test
+    void scardReturnsZeroForMissingKey() {
+        assertEquals(":0\r\n", e.execute(new String[]{"SCARD", "missingScard"}));
+    }
+
+    @Test
+    void scardDoesNotCountDuplicateMembers() {
+        e.execute(new String[]{"SADD", "scard2", "Java", "Python"});
+        e.execute(new String[]{"SADD", "scard2", "Java"});
+        assertEquals(":2\r\n", e.execute(new String[]{"SCARD", "scard2"}));
+    }
+
+    @Test
+    void scardReflectsRemovedMembers() {
+        e.execute(new String[]{"SADD", "scard3", "Java", "Python", "React"});
+        e.execute(new String[]{"SREM", "scard3", "Python"});
+        assertEquals(":2\r\n", e.execute(new String[]{"SCARD", "scard3"}));
+    }
+
+    @Test
+    void scardRejectsWrongDataType() {
+        e.execute(new String[]{"SET", "scardString", "hello"});
+        assertTrue(e.execute(new String[]{"SCARD", "scardString"}).startsWith("-"));
+    }
+
+    @Test
+    void scardRejectsWrongNumberOfArguments() {
+        assertTrue(e.execute(new String[]{"SCARD"}).startsWith("-"));
+        assertTrue(e.execute(new String[]{"SCARD", "s", "extra"}).startsWith("-"));
+    }
+
+    // ---------------- SORTED SET TESTS ----------------
+
+    @Test
+    void supportsSortedSets() {
+        assertEquals(
+                ":2\r\n",
+                e.execute(new String[]{"ZADD", "z", "2", "b", "1", "a"})
+        );
+
+        assertEquals(
+                "*2\r\n$1\r\na\r\n$1\r\nb\r\n",
+                e.execute(new String[]{"ZRANGE", "z", "0", "-1"})
+        );
+    }
+
+    @Test
+    void zcardReturnsCorrectMemberCount() {
+        e.execute(new String[]{"ZADD", "zcard1", "1", "a", "2", "b"});
+        assertEquals(":2\r\n", e.execute(new String[]{"ZCARD", "zcard1"}));
+    }
+
+    @Test
+    void zcardReturnsZeroForMissingKey() {
+        assertEquals(":0\r\n", e.execute(new String[]{"ZCARD", "missingZcard"}));
+    }
+
+    @Test
+    void zcardDoesNotCountUpdatedMemberTwice() {
+        e.execute(new String[]{"ZADD", "zcard2", "1", "a", "2", "b"});
+        e.execute(new String[]{"ZADD", "zcard2", "5", "a"});
+        assertEquals(":2\r\n", e.execute(new String[]{"ZCARD", "zcard2"}));
+    }
+
+    @Test
+    void zcardRejectsWrongNumberOfArguments() {
+        assertTrue(e.execute(new String[]{"ZCARD"}).startsWith("-"));
+        assertTrue(e.execute(new String[]{"ZCARD", "z", "extra"}).startsWith("-"));
+    }
+
+    @Test
+    void zcardRejectsWrongDataType() {
+        e.execute(new String[]{"SET", "zcardString", "hello"});
+        assertTrue(e.execute(new String[]{"ZCARD", "zcardString"}).startsWith("-"));
+    }
+
+
+    // ---------------- ADDITIONAL SORTED SET TESTS ----------------
+
+    @Test
+    void zrangeOrdersEqualScoresAlphabetically() {
+        e.execute(new String[]{
+                "ZADD", "equalScores",
+                "5", "Charlie",
+                "5", "Alice",
+                "5", "Bob"
+        });
+
+        assertEquals(
+                "*3\r\n$5\r\nAlice\r\n$3\r\nBob\r\n$7\r\nCharlie\r\n",
+                e.execute(new String[]{"ZRANGE", "equalScores", "0", "-1"})
+        );
+    }
+
+    @Test
+    void zaddUpdatingScoreChangesRangePosition() {
+        e.execute(new String[]{
+                "ZADD", "updateScore",
+                "1", "Alice",
+                "2", "Bob"
+        });
+
+        e.execute(new String[]{"ZADD", "updateScore", "3", "Alice"});
+
+        assertEquals(
+                "*2\r\n$3\r\nBob\r\n$5\r\nAlice\r\n",
+                e.execute(new String[]{"ZRANGE", "updateScore", "0", "-1"})
+        );
+    }
+
+    @Test
+    void zrangeHandlesNegativeIndexes() {
+        e.execute(new String[]{
+                "ZADD", "negativeRange",
+                "1", "A",
+                "2", "B",
+                "3", "C"
+        });
+
+        assertEquals(
+                "*2\r\n$1\r\nB\r\n$1\r\nC\r\n",
+                e.execute(new String[]{"ZRANGE", "negativeRange", "-2", "-1"})
+        );
+    }
+
+    @Test
+    void zrangeReturnsEmptyForOutOfRangeIndexes() {
+        e.execute(new String[]{"ZADD", "outsideRange", "1", "A"});
+
+        assertEquals(
+                "*0\r\n",
+                e.execute(new String[]{"ZRANGE", "outsideRange", "5", "10"})
+        );
+
+        assertEquals(
+                "*0\r\n",
+                e.execute(new String[]{"ZRANGE", "outsideRange", "0", "-5"})
+        );
+    }
+
+    @Test
+    void zrangeReturnsEmptyForMissingKey() {
+        assertEquals(
+                "*0\r\n",
+                e.execute(new String[]{"ZRANGE", "missingSortedSet", "0", "-1"})
+        );
+    }
+
+    @Test
+    void zrangeHandlesExtremeIntegerIndexes() {
+        e.execute(new String[]{
+                "ZADD", "extremeRange",
+                "1", "A",
+                "2", "B"
+        });
+
+        assertEquals(
+                "*0\r\n",
+                e.execute(new String[]{
+                        "ZRANGE", "extremeRange",
+                        "-2147483648", "-2147483648"
+                })
+        );
+    }
+
+    // ---------------- DEL TESTS ----------------
+
+    @Test
+    void delSupportsMultipleKeysAndMissingKeys() {
+        e.execute(new String[]{"SET", "delA", "one"});
+        e.execute(new String[]{"SET", "delB", "two"});
+
+        assertEquals(
+                ":2\r\n",
+                e.execute(new String[]{"DEL", "delA", "delB", "missing"})
+        );
+
+        assertEquals(
+                ":0\r\n",
+                e.execute(new String[]{"DEL", "delA", "delB"})
+        );
+    }
+
+    @Test
+    void delCountsDuplicateKeyOnlyOnce() {
+        e.execute(new String[]{"SET", "duplicateKey", "value"});
+
+        assertEquals(
+                ":1\r\n",
+                e.execute(new String[]{"DEL", "duplicateKey", "duplicateKey"})
+        );
+    }
+
+    // ---------------- FLUSHDB TESTS ----------------
+
+    @Test
+    void flushDbClearsAllTypes() {
+        e.execute(new String[]{"SET", "stringKey", "value"});
+        e.execute(new String[]{"RPUSH", "listKey", "item"});
+        e.execute(new String[]{"HSET", "hashKey", "field", "value"});
+        e.execute(new String[]{"SADD", "setKey", "member"});
+        e.execute(new String[]{"ZADD", "zsetKey", "10", "member"});
+
+        assertEquals(
+                "+OK\r\n",
+                e.execute(new String[]{"FLUSHDB"})
+        );
+
+        assertEquals(
+                ":0\r\n",
+                e.execute(new String[]{"DBSIZE"})
+        );
+    }
+
+    // ---------------- GETSET TEST ----------------
+
+    @Test
+    void supportsGetSet() {
+        assertEquals(
+                "$-1\r\n",
+                e.execute(new String[]{"GETSET", "city", "Hyderabad"})
+        );
+
+        assertEquals(
+                "$9\r\nHyderabad\r\n",
+                e.execute(new String[]{"GET", "city"})
+        );
+
+        assertEquals(
+                "$9\r\nHyderabad\r\n",
+                e.execute(new String[]{"GETSET", "city", "Mumbai"})
+        );
+
+        assertEquals(
+                "$6\r\nMumbai\r\n",
+                e.execute(new String[]{"GET", "city"})
+        );
+    }
+
+    // ---------------- MSET AND MGET TESTS ----------------
+
+    @Test
+    void supportsMultiSetAndMultiGet() {
+        assertEquals(
+                "+OK\r\n",
+                e.execute(new String[]{
+                        "MSET",
+                        "name", "Shantanu",
+                        "city", "Hyderabad",
+                        "language", "Java"
+                })
+        );
+
+        assertEquals(
+                "*3\r\n"
+                        + "$8\r\nShantanu\r\n"
+                        + "$9\r\nHyderabad\r\n"
+                        + "$4\r\nJava\r\n",
+                e.execute(new String[]{
+                        "MGET", "name", "city", "language"
+                })
+        );
+    }
+
+    // ---------------- RENAME TEST ----------------
+
+    @Test
+    void supportsRename() {
+        e.execute(new String[]{"SET", "oldkey", "RedisX"});
+
+        assertEquals(
+                "+OK\r\n",
+                e.execute(new String[]{"RENAME", "oldkey", "newkey"})
+        );
+
+        assertEquals(
+                "$-1\r\n",
+                e.execute(new String[]{"GET", "oldkey"})
+        );
+
+        assertEquals(
+                "$6\r\nRedisX\r\n",
+                e.execute(new String[]{"GET", "newkey"})
+        );
+    }
+
+    // ---------------- RENAMENX TEST ----------------
+
+    @Test
+    void supportsRenameNx() {
+        e.execute(new String[]{"SET", "source", "One"});
+        e.execute(new String[]{"SET", "destination", "Two"});
+
+        assertEquals(
+                ":0\r\n",
+                e.execute(new String[]{"RENAMENX", "source", "destination"})
+        );
+
+        assertEquals(
+                "$3\r\nOne\r\n",
+                e.execute(new String[]{"GET", "source"})
+        );
+
+        assertEquals(
+                "$3\r\nTwo\r\n",
+                e.execute(new String[]{"GET", "destination"})
+        );
+
+        assertEquals(
+                ":1\r\n",
+                e.execute(new String[]{"RENAMENX", "source", "newDestination"})
+        );
+    }
+
+    // ---------------- KEYS TEST ----------------
+
+    @Test
+    void supportsKeysPattern() {
+        e.execute(new String[]{"SET", "user:1", "A"});
+        e.execute(new String[]{"SET", "user:2", "B"});
+        e.execute(new String[]{"SET", "product:1", "C"});
+
+        assertEquals(
+                "*2\r\n"
+                        + "$6\r\nuser:1\r\n"
+                        + "$6\r\nuser:2\r\n",
+                e.execute(new String[]{"KEYS", "user:*"})
+        );
+    }
+
+    // ---------------- WRONG TYPE TESTS ----------------
+
+    @Test
+    void wrongTypeCommandsShouldReturnErrorsWithoutChangingStoredValues() {
+
+        String wrongTypeError =
+                "-ERR WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+        // Create one key of each supported data type.
+        e.execute(new String[]{"SET", "stringKey", "value"});
+        e.execute(new String[]{"RPUSH", "listKey", "item"});
+        e.execute(new String[]{"HSET", "hashKey", "name", "Ada"});
+        e.execute(new String[]{"SADD", "setKey", "member"});
+        e.execute(new String[]{"ZADD", "zsetKey", "10", "member"});
+
+        // Try commands that do not match the key's data type.
+        assertEquals(
+                wrongTypeError,
+                e.execute(new String[]{"LPUSH", "stringKey", "item"})
+        );
+
+        assertEquals(
+                wrongTypeError,
+                e.execute(new String[]{"GET", "listKey"})
+        );
+
+        assertEquals(
+                wrongTypeError,
+                e.execute(new String[]{"SADD", "hashKey", "member"})
+        );
+
+        assertEquals(
+                wrongTypeError,
+                e.execute(new String[]{"ZADD", "setKey", "1", "member"})
+        );
+
+        assertEquals(
+                wrongTypeError,
+                e.execute(new String[]{"HGETALL", "zsetKey"})
+        );
+
+        // Verify that failed commands did not change the original values.
+        assertEquals(
+                "$5\r\nvalue\r\n",
+                e.execute(new String[]{"GET", "stringKey"})
+        );
+
+        assertEquals(
+                "*1\r\n$4\r\nitem\r\n",
+                e.execute(new String[]{"LRANGE", "listKey", "0", "-1"})
+        );
+
+        assertEquals(
+                "$3\r\nAda\r\n",
+                e.execute(new String[]{"HGET", "hashKey", "name"})
+        );
+
+        assertEquals(
+                "*1\r\n$6\r\nmember\r\n",
+                e.execute(new String[]{"SMEMBERS", "setKey"})
+        );
+
+        assertEquals(
+                "*1\r\n$6\r\nmember\r\n",
+                e.execute(new String[]{"ZRANGE", "zsetKey", "0", "-1"})
+        );
+    }
+
+    // ---------------- SORTED SET EDGE CASE TESTS ----------------
+
+    @Test
+    void zaddRejectsNaNAndInfinityScores() {
+
+        assertTrue(e.execute(
+                new String[]{"ZADD", "z", "NaN", "nan"}
+        ).startsWith("-ERR "));
+
+        assertTrue(e.execute(
+                new String[]{"ZADD", "z", "Infinity", "positive"}
+        ).startsWith("-ERR "));
+
+        assertTrue(e.execute(
+                new String[]{"ZADD", "z", "-Infinity", "negative"}
+        ).startsWith("-ERR "));
+
+        // Verify that no member was inserted.
+        assertEquals(
+                "*0\r\n",
+                e.execute(new String[]{"ZRANGE", "z", "0", "-1"})
+        );
+    }
+
+    @Test
+    void zaddRejectsInvalidScoreWithoutChangingExistingData() {
+
+        e.execute(new String[]{"ZADD", "z", "10", "existing"});
+
+        assertTrue(e.execute(
+                new String[]{"ZADD", "z", "20", "new", "NaN", "invalid"}
+        ).startsWith("-ERR "));
+
+        // Existing member must remain; invalid command must not add "new".
+        assertEquals(
+                "*1\r\n$8\r\nexisting\r\n",
+                e.execute(new String[]{"ZRANGE", "z", "0", "-1"})
+        );
+    }
+
+    @Test
+    void zaddAcceptsVeryLargeAndVerySmallFiniteScores() {
+
+        assertEquals(
+                ":2\r\n",
+                e.execute(new String[]{
+                        "ZADD", "z",
+                        "1.7976931348623157E308", "large",
+                        "4.9E-324", "small"
+                })
+        );
+
+        assertEquals(
+                "*2\r\n$5\r\nsmall\r\n$5\r\nlarge\r\n",
+                e.execute(new String[]{"ZRANGE", "z", "0", "-1"})
+        );
+    }
+
+    @Test
+    void zaddRejectsMalformedNumericScore() {
+
+        assertTrue(e.execute(
+                new String[]{"ZADD", "z", "abc", "member"}
+        ).startsWith("-ERR "));
+
+        // Verify that the invalid score did not insert a member.
+        assertEquals(
+                "*0\r\n",
+                e.execute(new String[]{"ZRANGE", "z", "0", "-1"})
+        );
+    }
+}
+
+
+================================================================================
+FILE: src/test/java/com/shantanu/redis/command/TransactionCommandTest.java
+================================================================================
+
+package com.shantanu.redis.command;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import com.shantanu.redis.RedisStore;
+
+class TransactionCommandTest {
+
+    private RedisStore store;
+    private CommandExecutor executor;
+
+    @BeforeEach
+    void setUp() {
+        store = new RedisStore();
+        executor = new CommandExecutor(store);
+    }
+
+    @Test
+    void multiQueuesCommandsAndExecReturnsNestedRespReplies() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "city", "Hyderabad"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"GET", "city"})
+        );
+
+        assertEquals(
+            "*2\r\n+OK\r\n$9\r\nHyderabad\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals("Hyderabad", store.get("city"));
+    }
+
+    @Test
+    void discardDropsQueuedCommands() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "discarded", "yes"})
+        );
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"DISCARD"})
+        );
+
+        assertEquals(null, store.get("discarded"));
+
+        assertEquals(
+            "-ERR EXEC without MULTI\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+    }
+
+    @Test
+    void execOutsideMultiReturnsError() {
+        assertEquals(
+            "-ERR EXEC without MULTI\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+    }
+
+    @Test
+    void discardOutsideMultiReturnsError() {
+        assertEquals(
+            "-ERR DISCARD without MULTI\r\n",
+            executor.execute(new String[]{"DISCARD"})
+        );
+    }
+
+    @Test
+    void nestedMultiIsRejectedWithoutDroppingOriginalQueue() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "-ERR MULTI calls can not be nested\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "kept", "yes"})
+        );
+
+        assertEquals(
+            "*1\r\n+OK\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals("yes", store.get("kept"));
+    }
+
+    @Test
+    void runtimeCommandErrorIsReturnedAsAnExecArrayElementAndLaterCommandsRun() {
+
+        // Store a non-numeric value before starting the transaction.
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"SET", "not-an-integer", "abc"})
+        );
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"INCR", "not-an-integer"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "after-error", "yes"})
+        );
+
+        String result = executor.execute(new String[]{"EXEC"});
+
+        assertEquals(
+            "*2\r\n-ERR value is not an integer or out of range\r\n+OK\r\n",
+            result
+        );
+
+        // The second queued command must execute even after INCR fails.
+        assertEquals("yes", store.get("after-error"));
+    }
+
+    @Test
+    void transactionStateIsScopedToExecutorConnection() {
+        CommandExecutor secondConnection = new CommandExecutor(store);
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "private-queue", "value"})
+        );
+
+        assertEquals(
+            "$-1\r\n",
+            secondConnection.execute(new String[]{"GET", "private-queue"})
+        );
+
+        assertEquals(
+            "*1\r\n+OK\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals(
+            "$5\r\nvalue\r\n",
+            secondConnection.execute(new String[]{"GET", "private-queue"})
+        );
+    }
+}
+
+
+================================================================================
+FILE: src/test/java/com/shantanu/redis/security/CommandExecutorAuthenticationTest.java
+================================================================================
+package com.shantanu.redis.security;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
+
+import com.shantanu.redis.RedisStore;
+import com.shantanu.redis.command.CommandExecutor;
+
+class CommandExecutorAuthenticationTest {
+
+    private RedisStore store;
+    private OracleUserService userService;
+
+    @BeforeEach
+    void setUp() {
+        store = new RedisStore();
+        userService = mock(OracleUserService.class);
+    }
+
+    private CommandExecutor newExecutor() {
+        return new CommandExecutor(store, null, userService);
+    }
+
+    @Test
+    void rejectsCommandsBeforeAuthentication() {
+        CommandExecutor executor = newExecutor();
+
+        assertEquals(
+            "-ERR NOAUTH Authentication required.\r\n",
+            executor.execute(new String[]{"PING"})
+        );
+
+        assertEquals(
+            "-ERR NOAUTH Authentication required.\r\n",
+            executor.execute(new String[]{"SET", "secret:key", "value"})
+        );
+
+        assertNull(store.get("secret:key"));
+    }
+
+    @Test
+    void acceptsValidAuthenticationAndAllowsCommands() {
+        when(userService.authenticateTcp("test-user", "test-password"))
+            .thenReturn(new OracleUserService.TcpIdentity(
+                10L, "test-user", "USER"
+            ));
+
+        CommandExecutor executor = newExecutor();
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{
+                "AUTH", "test-user", "test-password"
+            })
+        );
+
+        assertEquals(
+            "+PONG\r\n",
+            executor.execute(new String[]{"PING"})
+        );
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"SET", "city", "Hyderabad"})
+        );
+
+        assertEquals("Hyderabad", store.get("city"));
+    }
+
+    @Test
+    void failedAuthenticationDoesNotLeaveConnectionAuthenticated() {
+        when(userService.authenticateTcp("valid-user", "valid-password"))
+            .thenReturn(new OracleUserService.TcpIdentity(
+                11L, "valid-user", "USER"
+            ));
+
+        when(userService.authenticateTcp("invalid-user", "wrong-password"))
+            .thenThrow(new ResponseStatusException(
+                HttpStatus.UNAUTHORIZED, "Invalid credentials"
+            ));
+
+        CommandExecutor executor = newExecutor();
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{
+                "AUTH", "valid-user", "valid-password"
+            })
+        );
+
+        assertEquals(
+            "-ERR invalid username or password\r\n",
+            executor.execute(new String[]{
+                "AUTH", "invalid-user", "wrong-password"
+            })
+        );
+
+        assertEquals(
+            "-ERR NOAUTH Authentication required.\r\n",
+            executor.execute(new String[]{"PING"})
+        );
+    }
+
+    @Test
+    void authenticationIsIsolatedPerConnection() {
+        when(userService.authenticateTcp("user-one", "password-one"))
+            .thenReturn(new OracleUserService.TcpIdentity(
+                12L, "user-one", "USER"
+            ));
+
+        CommandExecutor firstConnection = newExecutor();
+        CommandExecutor secondConnection = newExecutor();
+
+        assertEquals(
+            "+OK\r\n",
+            firstConnection.execute(new String[]{
+                "AUTH", "user-one", "password-one"
+            })
+        );
+
+        assertEquals(
+            "+PONG\r\n",
+            firstConnection.execute(new String[]{"PING"})
+        );
+
+        assertEquals(
+            "-ERR NOAUTH Authentication required.\r\n",
+            secondConnection.execute(new String[]{"PING"})
+        );
+    }
+
+    @Test
+    void userCannotFlushDatabase() {
+        when(userService.authenticateTcp("normal-user", "password"))
+            .thenReturn(new OracleUserService.TcpIdentity(
+                13L, "normal-user", "USER"
+            ));
+
+        store.set("keep:key", "keep-value");
+
+        CommandExecutor executor = newExecutor();
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{
+                "AUTH", "normal-user", "password"
+            })
+        );
+
+        assertEquals(
+            "-ERR NOPERM Administrator permission required.\r\n",
+            executor.execute(new String[]{"FLUSHDB"})
+        );
+
+        assertEquals("keep-value", store.get("keep:key"));
+    }
+
+    @Test
+    void userCannotQueueFlushDatabaseInsideTransaction() {
+        when(userService.authenticateTcp("normal-user", "password"))
+            .thenReturn(new OracleUserService.TcpIdentity(
+                14L, "normal-user", "USER"
+            ));
+
+        store.set("keep:key", "keep-value");
+
+        CommandExecutor executor = newExecutor();
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{
+                "AUTH", "normal-user", "password"
+            })
+        );
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "-ERR NOPERM Administrator permission required.\r\n",
+            executor.execute(new String[]{"FLUSHDB"})
+        );
+
+        assertEquals(
+            "-ERR EXECABORT Transaction discarded because of previous errors.\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals("keep-value", store.get("keep:key"));
+    }
+
+    @Test
+    void adminCanFlushDatabaseInsideTransaction() {
+        when(userService.authenticateTcp("admin-user", "admin-password"))
+            .thenReturn(new OracleUserService.TcpIdentity(
+                15L, "admin-user", "ADMIN"
+            ));
+
+        store.set("remove:key", "remove-value");
+
+        CommandExecutor executor = newExecutor();
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{
+                "AUTH", "admin-user", "admin-password"
+            })
+        );
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"FLUSHDB"})
+        );
+
+        assertEquals(
+            "*1\r\n+OK\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertNull(store.get("remove:key"));
+    }
+}
+

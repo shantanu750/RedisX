@@ -1,0 +1,1303 @@
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/api/RedisTcpIntegrationTest.java
+==========================================================================================
+
+package com.shantanu.redis.api;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.DefaultApplicationArguments;
+
+import com.shantanu.redis.RedisStore;
+import com.shantanu.redis.api.TcpServerRunner.ListenerState;
+
+class RedisTcpIntegrationTest {
+
+    private TcpServerRunner runner;
+    private int port;
+
+    @BeforeEach
+    void startTcpServer() throws Exception {
+        port = findAvailablePort();
+
+        // In-memory mode: tests cannot modify the real persistence dump.
+        RedisStore store = new RedisStore();
+
+        runner = new TcpServerRunner(store, port);
+        runner.run(new DefaultApplicationArguments());
+
+        assertTrue(
+            awaitRunning(),
+            "TCP listener did not start"
+        );
+    }
+
+    @AfterEach
+    void stopTcpServer() {
+        if (runner != null) {
+            runner.shutdown();
+        }
+    }
+
+    @Test
+    void shouldExecutePingSetAndGetOverOneConnection() throws Exception {
+
+        try (Socket socket = connect()) {
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+
+            writeCommand(output, "PING");
+            assertEquals("PONG", readResponse(input));
+
+            writeCommand(output, "SET", "city", "Hyderabad");
+            assertEquals("OK", readResponse(input));
+
+            writeCommand(output, "GET", "city");
+            assertEquals("Hyderabad", readResponse(input));
+        }
+    }
+
+    @Test
+    void shouldProcessPipelinedCommandsInOrder() throws Exception {
+
+        try (Socket socket = connect()) {
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+
+            ByteArrayOutputStream pipeline = new ByteArrayOutputStream();
+
+            appendCommand(pipeline, "SET", "pipeline_key", "RedisX");
+            appendCommand(pipeline, "GET", "pipeline_key");
+            appendCommand(pipeline, "PING");
+
+            // Send all three requests together.
+            output.write(pipeline.toByteArray());
+            output.flush();
+
+            assertEquals("OK", readResponse(input));
+            assertEquals("RedisX", readResponse(input));
+            assertEquals("PONG", readResponse(input));
+        }
+    }
+
+    @Test
+    void shouldReturnNullBulkValuesForMissingMgetKeys() throws Exception {
+
+        try (Socket socket = connect()) {
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+
+            writeCommand(output, "SET", "mget_one", "Java");
+            assertEquals("OK", readResponse(input));
+
+            writeCommand(output, "SET", "mget_three", "RedisX");
+            assertEquals("OK", readResponse(input));
+
+            writeCommand(
+                output,
+                "MGET",
+                "mget_one",
+                "mget_missing",
+                "mget_three"
+            );
+
+            Object response = readResponse(input);
+
+            assertEquals(
+                Arrays.asList("Java", null, "RedisX"),
+                response
+            );
+        }
+    }
+
+    @Test
+    void shouldShareDataBetweenIndependentClientConnections()
+        throws Exception {
+
+        try (Socket firstClient = connect()) {
+            writeCommand(
+                firstClient.getOutputStream(),
+                "SET",
+                "shared_key",
+                "shared_value"
+            );
+
+            assertEquals(
+                "OK",
+                readResponse(firstClient.getInputStream())
+            );
+        }
+
+        try (Socket secondClient = connect()) {
+            writeCommand(
+                secondClient.getOutputStream(),
+                "GET",
+                "shared_key"
+            );
+
+            assertEquals(
+                "shared_value",
+                readResponse(secondClient.getInputStream())
+            );
+        }
+    }
+
+    @Test
+    void malformedClientRequestShouldNotStopTcpListener()
+        throws Exception {
+
+        try (Socket malformedClient = connect()) {
+            malformedClient.setSoTimeout(3000);
+
+            OutputStream output = malformedClient.getOutputStream();
+
+            // RESP2 commands must be arrays of bulk strings.
+            output.write(
+                "PING\r\n".getBytes(StandardCharsets.UTF_8)
+            );
+            output.flush();
+
+            assertEquals(
+                -1,
+                malformedClient.getInputStream().read(),
+                "Malformed connection should be closed"
+            );
+        }
+
+        assertEquals(ListenerState.RUNNING, runner.getState());
+
+        // A new client must still be able to use the server.
+        try (Socket healthyClient = connect()) {
+            writeCommand(healthyClient.getOutputStream(), "PING");
+
+            assertEquals(
+                "PONG",
+                readResponse(healthyClient.getInputStream())
+            );
+        }
+    }
+
+    @Test
+    void oversizedArrayRequestShouldCloseOnlyThatConnection()
+        throws Exception {
+
+        try (Socket oversizedClient = connect()) {
+            oversizedClient.setSoTimeout(3000);
+
+            oversizedClient.getOutputStream().write(
+                "*1025\r\n".getBytes(StandardCharsets.UTF_8)
+            );
+            oversizedClient.getOutputStream().flush();
+
+            assertEquals(
+                -1,
+                oversizedClient.getInputStream().read(),
+                "Oversized request should cause client disconnection"
+            );
+        }
+
+        assertEquals(ListenerState.RUNNING, runner.getState());
+
+        try (Socket healthyClient = connect()) {
+            writeCommand(healthyClient.getOutputStream(), "PING");
+
+            assertEquals(
+                "PONG",
+                readResponse(healthyClient.getInputStream())
+            );
+        }
+    }
+
+    @Test
+    void shouldHandleMultipleConcurrentClients() throws Exception {
+
+        int clientCount = 8;
+
+        ExecutorService executor =
+            Executors.newFixedThreadPool(clientCount);
+
+        try {
+            List<Callable<Boolean>> tasks = new ArrayList<>();
+
+            for (int i = 0; i < clientCount; i++) {
+                final int clientNumber = i;
+
+                tasks.add(() -> {
+                    String key = "concurrent_key_" + clientNumber;
+                    String value = "value_" + clientNumber;
+
+                    try (Socket socket = connect()) {
+                        InputStream input = socket.getInputStream();
+                        OutputStream output = socket.getOutputStream();
+
+                        writeCommand(output, "SET", key, value);
+
+                        if (!"OK".equals(readResponse(input))) {
+                            return false;
+                        }
+
+                        writeCommand(output, "GET", key);
+
+                        return value.equals(readResponse(input));
+                    }
+                });
+            }
+
+            List<Future<Boolean>> results = executor.invokeAll(tasks);
+
+            for (Future<Boolean> result : results) {
+                assertTrue(
+                    result.get(),
+                    "A concurrent client failed"
+                );
+            }
+
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertEquals(ListenerState.RUNNING, runner.getState());
+    }
+
+
+    @Test
+    void shouldExecuteMultiExecTransactionOverTcpConnection() throws Exception {
+        try (Socket socket = connect()) {
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+
+            writeCommand(output, "MULTI");
+            assertEquals("OK", readResponse(input));
+
+            writeCommand(output, "SET", "transaction_city", "Hyderabad");
+            assertEquals("QUEUED", readResponse(input));
+
+            writeCommand(output, "GET", "transaction_city");
+            assertEquals("QUEUED", readResponse(input));
+
+            writeCommand(output, "EXEC");
+            assertEquals(
+                Arrays.asList("OK", "Hyderabad"),
+                readResponse(input)
+            );
+        }
+    }
+
+    @Test
+    void shouldDiscardQueuedCommandsOverTcp() throws Exception {
+        try (Socket socket = connect()) {
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+
+            writeCommand(output, "MULTI");
+            assertEquals("OK", readResponse(input));
+
+            writeCommand(output, "SET", "discarded_tcp", "value");
+            assertEquals("QUEUED", readResponse(input));
+
+            writeCommand(output, "DISCARD");
+            assertEquals("OK", readResponse(input));
+
+            writeCommand(output, "GET", "discarded_tcp");
+            assertNull(readResponse(input));
+        }
+    }
+
+    @Test
+    void transactionQueueShouldBeIsolatedPerTcpConnection() throws Exception {
+        try (Socket first = connect(); Socket second = connect()) {
+            writeCommand(first.getOutputStream(), "MULTI");
+            assertEquals("OK", readResponse(first.getInputStream()));
+
+            writeCommand(first.getOutputStream(), "SET", "connection_scope", "value");
+            assertEquals("QUEUED", readResponse(first.getInputStream()));
+
+            writeCommand(second.getOutputStream(), "GET", "connection_scope");
+            assertNull(readResponse(second.getInputStream()));
+
+            writeCommand(first.getOutputStream(), "EXEC");
+            assertEquals(Arrays.asList("OK"), readResponse(first.getInputStream()));
+
+            writeCommand(second.getOutputStream(), "GET", "connection_scope");
+            assertEquals("value", readResponse(second.getInputStream()));
+        }
+    }
+
+
+    @Test
+    void watchedKeyChangedByAnotherClientShouldAbortExec() throws Exception {
+        try (Socket watcher = connect(); Socket writer = connect()) {
+            InputStream watcherInput = watcher.getInputStream();
+            OutputStream watcherOutput = watcher.getOutputStream();
+
+            writeCommand(writer.getOutputStream(), "SET", "watched_city", "Pune");
+            assertEquals("OK", readResponse(writer.getInputStream()));
+
+            writeCommand(watcherOutput, "WATCH", "watched_city");
+            assertEquals("OK", readResponse(watcherInput));
+
+            writeCommand(watcherOutput, "MULTI");
+            assertEquals("OK", readResponse(watcherInput));
+            writeCommand(watcherOutput, "SET", "transaction_result", "should-not-run");
+            assertEquals("QUEUED", readResponse(watcherInput));
+
+            writeCommand(writer.getOutputStream(), "SET", "watched_city", "Hyderabad");
+            assertEquals("OK", readResponse(writer.getInputStream()));
+
+            writeCommand(watcherOutput, "EXEC");
+            assertNull(readResponse(watcherInput));
+
+            writeCommand(writer.getOutputStream(), "GET", "transaction_result");
+            assertNull(readResponse(writer.getInputStream()));
+        }
+    }
+
+    @Test
+    void watchedKeyUnchangedShouldAllowExec() throws Exception {
+        try (Socket socket = connect()) {
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+
+            writeCommand(output, "WATCH", "stable_key");
+            assertEquals("OK", readResponse(input));
+            writeCommand(output, "MULTI");
+            assertEquals("OK", readResponse(input));
+            writeCommand(output, "SET", "stable_result", "committed");
+            assertEquals("QUEUED", readResponse(input));
+            writeCommand(output, "EXEC");
+            assertEquals(Arrays.asList("OK"), readResponse(input));
+        }
+    }
+
+    @Test
+    void expiredWatchedKeyShouldAbortExec() throws Exception {
+        try (Socket socket = connect()) {
+            InputStream input = socket.getInputStream();
+            OutputStream output = socket.getOutputStream();
+
+            writeCommand(output, "SET", "short_lived_watch", "value", "EX", "1");
+            assertEquals("OK", readResponse(input));
+            writeCommand(output, "WATCH", "short_lived_watch");
+            assertEquals("OK", readResponse(input));
+            writeCommand(output, "MULTI");
+            assertEquals("OK", readResponse(input));
+            writeCommand(output, "SET", "expiry_result", "should-not-run");
+            assertEquals("QUEUED", readResponse(input));
+
+            Thread.sleep(1200);
+
+            writeCommand(output, "EXEC");
+            assertNull(readResponse(input));
+            writeCommand(output, "GET", "expiry_result");
+            assertNull(readResponse(input));
+        }
+    }
+
+    @Test
+    void unwatchShouldAllowExecAfterKeyChanges() throws Exception {
+        try (Socket watcher = connect(); Socket writer = connect()) {
+            InputStream input = watcher.getInputStream();
+            OutputStream output = watcher.getOutputStream();
+
+            writeCommand(output, "WATCH", "unwatched_key");
+            assertEquals("OK", readResponse(input));
+            writeCommand(output, "UNWATCH");
+            assertEquals("OK", readResponse(input));
+
+            writeCommand(writer.getOutputStream(), "SET", "unwatched_key", "changed");
+            assertEquals("OK", readResponse(writer.getInputStream()));
+
+            writeCommand(output, "MULTI");
+            assertEquals("OK", readResponse(input));
+            writeCommand(output, "SET", "unwatch_result", "committed");
+            assertEquals("QUEUED", readResponse(input));
+            writeCommand(output, "EXEC");
+            assertEquals(Arrays.asList("OK"), readResponse(input));
+        }
+    }
+
+    @Test
+    void shouldDeliverPublishedMessageToSubscriberOverAnotherConnection() throws Exception {
+        try (Socket subscriber = connect(); Socket publisher = connect()) {
+            InputStream subscriberInput = subscriber.getInputStream();
+            OutputStream subscriberOutput = subscriber.getOutputStream();
+
+            writeCommand(subscriberOutput, "SUBSCRIBE", "announcements");
+            assertEquals(Arrays.asList("subscribe", "announcements", 1L),
+                readResponse(subscriberInput));
+
+            writeCommand(publisher.getOutputStream(), "PUBLISH", "announcements", "RedisX is running");
+            assertEquals(1L, readResponse(publisher.getInputStream()));
+
+            assertEquals(Arrays.asList("message", "announcements", "RedisX is running"),
+                readResponse(subscriberInput));
+        }
+    }
+
+    @Test
+    void shouldSupportMultipleSubscribersAndUnsubscribe() throws Exception {
+        try (Socket first = connect(); Socket second = connect(); Socket publisher = connect()) {
+            writeCommand(first.getOutputStream(), "SUBSCRIBE", "updates");
+            assertEquals(Arrays.asList("subscribe", "updates", 1L), readResponse(first.getInputStream()));
+
+            writeCommand(second.getOutputStream(), "SUBSCRIBE", "updates");
+            assertEquals(Arrays.asList("subscribe", "updates", 1L), readResponse(second.getInputStream()));
+
+            writeCommand(publisher.getOutputStream(), "PUBLISH", "updates", "v1");
+            assertEquals(2L, readResponse(publisher.getInputStream()));
+            assertEquals(Arrays.asList("message", "updates", "v1"), readResponse(first.getInputStream()));
+            assertEquals(Arrays.asList("message", "updates", "v1"), readResponse(second.getInputStream()));
+
+            writeCommand(first.getOutputStream(), "UNSUBSCRIBE", "updates");
+            assertEquals(Arrays.asList("unsubscribe", "updates", 0L), readResponse(first.getInputStream()));
+
+            writeCommand(publisher.getOutputStream(), "PUBLISH", "updates", "v2");
+            assertEquals(1L, readResponse(publisher.getInputStream()));
+            assertEquals(Arrays.asList("message", "updates", "v2"), readResponse(second.getInputStream()));
+        }
+    }
+
+    @Test
+    void unsubscribeWithoutChannelsShouldRemoveAllSubscriptions() throws Exception {
+        try (Socket subscriber = connect()) {
+            InputStream input = subscriber.getInputStream();
+            OutputStream output = subscriber.getOutputStream();
+
+            writeCommand(output, "SUBSCRIBE", "channel-a", "channel-b");
+            assertEquals(Arrays.asList("subscribe", "channel-a", 1L), readResponse(input));
+            assertEquals(Arrays.asList("subscribe", "channel-b", 2L), readResponse(input));
+
+            writeCommand(output, "UNSUBSCRIBE");
+            assertEquals(Arrays.asList("unsubscribe", "channel-a", 1L), readResponse(input));
+            assertEquals(Arrays.asList("unsubscribe", "channel-b", 0L), readResponse(input));
+        }
+    }
+
+    private Socket connect() throws IOException {
+        Socket socket = new Socket("127.0.0.1", port);
+        socket.setSoTimeout(5000);
+        return socket;
+    }
+
+    private int findAvailablePort() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        }
+    }
+
+    private boolean awaitRunning() throws InterruptedException {
+
+        long deadline = System.nanoTime()
+            + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+
+        while (System.nanoTime() < deadline) {
+            if (runner.getState() == ListenerState.RUNNING) {
+                return true;
+            }
+
+            if (runner.getState() == ListenerState.FAILED
+                || runner.getState() == ListenerState.STOPPED) {
+                return false;
+            }
+
+            Thread.sleep(25);
+        }
+
+        return runner.getState() == ListenerState.RUNNING;
+    }
+
+    private void writeCommand(
+        OutputStream output,
+        String... arguments
+    ) throws IOException {
+
+        ByteArrayOutputStream request = new ByteArrayOutputStream();
+        appendCommand(request, arguments);
+
+        output.write(request.toByteArray());
+        output.flush();
+    }
+
+    private void appendCommand(
+        ByteArrayOutputStream output,
+        String... arguments
+    ) throws IOException {
+
+        output.write(
+            ("*" + arguments.length + "\r\n")
+                .getBytes(StandardCharsets.UTF_8)
+        );
+
+        for (String argument : arguments) {
+            byte[] bytes = argument.getBytes(StandardCharsets.UTF_8);
+
+            output.write(
+                ("$" + bytes.length + "\r\n")
+                    .getBytes(StandardCharsets.UTF_8)
+            );
+
+            output.write(bytes);
+            output.write("\r\n".getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private Object readResponse(InputStream input) throws IOException {
+
+        String header = readLine(input);
+
+        if (header == null || header.isEmpty()) {
+            throw new EOFException("TCP connection closed unexpectedly");
+        }
+
+        char type = header.charAt(0);
+        String payload = header.substring(1);
+
+        return switch (type) {
+            case '+' -> payload;
+            case '-' -> throw new AssertionError(
+                "Redis returned an error: " + payload
+            );
+            case ':' -> Long.parseLong(payload);
+            case '$' -> readBulkString(input, Integer.parseInt(payload));
+            case '*' -> readArray(input, Integer.parseInt(payload));
+            default -> throw new IOException(
+                "Unknown RESP response type: " + type
+            );
+        };
+    }
+
+    private Object readBulkString(
+        InputStream input,
+        int length
+    ) throws IOException {
+
+        if (length == -1) {
+            return null;
+        }
+
+        if (length < -1) {
+            throw new IOException("Invalid bulk string length");
+        }
+
+        byte[] bytes = input.readNBytes(length);
+
+        if (bytes.length != length) {
+            throw new EOFException("Incomplete bulk string");
+        }
+
+        expectCrlf(input);
+
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    private List<Object> readArray(
+        InputStream input,
+        int length
+    ) throws IOException {
+
+        if (length == -1) {
+            return null;
+        }
+
+        if (length < -1) {
+            throw new IOException("Invalid array length");
+        }
+
+        List<Object> values = new ArrayList<>(length);
+
+        for (int i = 0; i < length; i++) {
+            values.add(readResponse(input));
+        }
+
+        return values;
+    }
+
+    private String readLine(InputStream input) throws IOException {
+
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+
+        while (true) {
+            int value = input.read();
+
+            if (value == -1) {
+                if (line.size() == 0) {
+                    return null;
+                }
+
+                throw new EOFException("Incomplete RESP line");
+            }
+
+            if (value == '\r') {
+                int next = input.read();
+
+                if (next != '\n') {
+                    throw new IOException("Invalid RESP line terminator");
+                }
+
+                return line.toString(StandardCharsets.UTF_8);
+            }
+
+            if (value == '\n') {
+                throw new IOException("Invalid RESP line terminator");
+            }
+
+            line.write(value);
+        }
+    }
+
+    private void expectCrlf(InputStream input) throws IOException {
+
+        int carriageReturn = input.read();
+        int lineFeed = input.read();
+
+        if (carriageReturn != '\r' || lineFeed != '\n') {
+            throw new IOException("Invalid bulk string terminator");
+        }
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/api/TcpServerRunnerLifecycleTest.java
+==========================================================================================
+
+package com.shantanu.redis.api;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.time.Duration;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.DefaultApplicationArguments;
+
+import com.shantanu.redis.RedisStore;
+import com.shantanu.redis.api.TcpServerRunner.ListenerState;
+
+class TcpServerRunnerLifecycleTest {
+
+    @Test
+    void listenerShouldStartAcceptConnectionsAndStop() throws Exception {
+
+        int port = findAvailablePort();
+
+        TcpServerRunner runner =
+            new TcpServerRunner(mock(RedisStore.class), port);
+
+        try {
+            runner.run(new DefaultApplicationArguments());
+
+            assertTrue(
+                awaitState(runner, ListenerState.RUNNING, Duration.ofSeconds(5)),
+                "TCP listener did not start"
+            );
+
+            assertEquals(port, runner.getPort());
+            assertTrue(runner.isRunning());
+
+            try (Socket client = new Socket("127.0.0.1", port)) {
+                assertTrue(client.isConnected());
+            }
+
+        } finally {
+            runner.shutdown();
+        }
+
+        assertTrue(
+            awaitState(runner, ListenerState.STOPPED, Duration.ofSeconds(5)),
+            "TCP listener did not stop"
+        );
+
+        assertTrue(
+            awaitPortAvailable(port, Duration.ofSeconds(5)),
+            "TCP port was not released after shutdown"
+        );
+    }
+
+    @Test
+    void listenerShouldReportFailureWhenPortIsAlreadyOccupied()
+        throws Exception {
+
+        int port = findAvailablePort();
+
+        try (ServerSocket occupiedSocket = new ServerSocket(port)) {
+
+            TcpServerRunner runner =
+                new TcpServerRunner(mock(RedisStore.class), port);
+
+            try {
+                runner.run(new DefaultApplicationArguments());
+
+                assertTrue(
+                    awaitState(
+                        runner,
+                        ListenerState.FAILED,
+                        Duration.ofSeconds(5)
+                    ),
+                    "Listener did not report port conflict"
+                );
+
+                assertEquals(false, runner.isRunning());
+                assertNotNull(runner.getFailureReason());
+
+            } finally {
+                runner.shutdown();
+            }
+        }
+    }
+
+    private int findAvailablePort() throws IOException {
+
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        }
+    }
+
+    private boolean awaitState(
+        TcpServerRunner runner,
+        ListenerState expected,
+        Duration timeout
+    ) throws InterruptedException {
+
+        long deadline = System.nanoTime() + timeout.toNanos();
+
+        while (System.nanoTime() < deadline) {
+
+            if (runner.getState() == expected) {
+                return true;
+            }
+
+            Thread.sleep(25);
+        }
+
+        return runner.getState() == expected;
+    }
+
+    private boolean awaitPortAvailable(
+        int port,
+        Duration timeout
+    ) throws InterruptedException {
+
+        long deadline = System.nanoTime() + timeout.toNanos();
+
+        while (System.nanoTime() < deadline) {
+
+            try (ServerSocket socket = new ServerSocket(port)) {
+                return true;
+            } catch (IOException ignored) {
+                Thread.sleep(25);
+            }
+        }
+
+        return false;
+    }
+}
+
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/command/CommandExecutorTest.java
+==========================================================================================
+package com.shantanu.redis.command;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import com.shantanu.redis.RedisStore;
+
+class CommandExecutorTest {
+
+    private CommandExecutor executor;
+
+    @BeforeEach
+    void setUp() {
+        RedisStore store = new RedisStore();
+        executor = new CommandExecutor(store);
+    }
+
+    // -------------------- STRING COMMAND TESTS --------------------
+
+    @Test
+    void testGetSet() {
+        assertEquals(
+            "$-1\r\n",
+            executor.execute(new String[]{"GETSET", "city", "Hyderabad"})
+        );
+
+        assertEquals(
+            "$9\r\nHyderabad\r\n",
+            executor.execute(new String[]{"GET", "city"})
+        );
+
+        assertEquals(
+            "$9\r\nHyderabad\r\n",
+            executor.execute(new String[]{"GETSET", "city", "Mumbai"})
+        );
+
+        assertEquals(
+            "$6\r\nMumbai\r\n",
+            executor.execute(new String[]{"GET", "city"})
+        );
+    }
+
+    @Test
+    void testMultiSetAndMultiGet() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{
+                "MSET",
+                "name", "Shantanu",
+                "city", "Hyderabad",
+                "language", "Java"
+            })
+        );
+
+        assertEquals(
+            "*3\r\n"
+                + "$8\r\nShantanu\r\n"
+                + "$9\r\nHyderabad\r\n"
+                + "$4\r\nJava\r\n",
+            executor.execute(new String[]{
+                "MGET", "name", "city", "language"
+            })
+        );
+    }
+
+    @Test
+    void testTypeAndStrlen() {
+        executor.execute(new String[]{"SET", "name", "Shantanu"});
+
+        assertEquals(
+            "+string\r\n",
+            executor.execute(new String[]{"TYPE", "name"})
+        );
+
+        assertEquals(
+            ":8\r\n",
+            executor.execute(new String[]{"STRLEN", "name"})
+        );
+
+        assertEquals(
+            "+none\r\n",
+            executor.execute(new String[]{"TYPE", "missing"})
+        );
+
+        assertEquals(
+            ":0\r\n",
+            executor.execute(new String[]{"STRLEN", "missing"})
+        );
+    }
+
+    @Test
+    void testAppend() {
+        executor.execute(new String[]{"SET", "message", "Hello"});
+
+        assertEquals(
+            ":11\r\n",
+            executor.execute(new String[]{
+                "APPEND", "message", " World"
+            })
+        );
+
+        assertEquals(
+            "$11\r\nHello World\r\n",
+            executor.execute(new String[]{"GET", "message"})
+        );
+    }
+
+    @Test
+    void testIncrementAndDecrement() {
+        assertEquals(
+            ":1\r\n",
+            executor.execute(new String[]{"INCR", "counter"})
+        );
+
+        assertEquals(
+            ":2\r\n",
+            executor.execute(new String[]{"INCR", "counter"})
+        );
+
+        assertEquals(
+            ":1\r\n",
+            executor.execute(new String[]{"DECR", "counter"})
+        );
+
+        assertEquals(
+            "$1\r\n1\r\n",
+            executor.execute(new String[]{"GET", "counter"})
+        );
+    }
+
+    // -------------------- KEY COMMAND TESTS --------------------
+
+    @Test
+    void testRename() {
+        executor.execute(new String[]{"SET", "oldkey", "RedisX"});
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{
+                "RENAME", "oldkey", "newkey"
+            })
+        );
+
+        assertEquals(
+            "$-1\r\n",
+            executor.execute(new String[]{"GET", "oldkey"})
+        );
+
+        assertEquals(
+            "$6\r\nRedisX\r\n",
+            executor.execute(new String[]{"GET", "newkey"})
+        );
+    }
+
+    @Test
+    void testRenameNx() {
+        executor.execute(new String[]{"SET", "source", "One"});
+        executor.execute(new String[]{"SET", "destination", "Two"});
+
+        assertEquals(
+            ":0\r\n",
+            executor.execute(new String[]{
+                "RENAMENX", "source", "destination"
+            })
+        );
+
+        assertEquals(
+            "$3\r\nOne\r\n",
+            executor.execute(new String[]{"GET", "source"})
+        );
+
+        assertEquals(
+            "$3\r\nTwo\r\n",
+            executor.execute(new String[]{"GET", "destination"})
+        );
+    }
+
+    @Test
+    void testKeys() {
+        executor.execute(new String[]{"SET", "user:1", "A"});
+        executor.execute(new String[]{"SET", "user:2", "B"});
+        executor.execute(new String[]{"SET", "product:1", "C"});
+
+        assertEquals(
+            "*2\r\n"
+                + "$6\r\nuser:1\r\n"
+                + "$6\r\nuser:2\r\n",
+            executor.execute(new String[]{"KEYS", "user:*"})
+        );
+    }
+
+    // -------------------- LIST COMMAND TEST --------------------
+
+    @Test
+    void testListLength() {
+        executor.execute(new String[]{
+            "RPUSH", "fruits", "Apple", "Banana"
+        });
+
+        assertEquals(
+            ":2\r\n",
+            executor.execute(new String[]{"LLEN", "fruits"})
+        );
+
+        assertEquals(
+            ":0\r\n",
+            executor.execute(new String[]{"LLEN", "missing"})
+        );
+    }
+}
+
+==========================================================================================
+FILE: src/test/java/com/shantanu/redis/command/TransactionCommandTest.java
+==========================================================================================
+
+package com.shantanu.redis.command;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import com.shantanu.redis.RedisStore;
+
+class TransactionCommandTest {
+
+    private RedisStore store;
+    private CommandExecutor executor;
+
+    @BeforeEach
+    void setUp() {
+        store = new RedisStore();
+        executor = new CommandExecutor(store);
+    }
+
+    @Test
+    void multiQueuesCommandsAndExecReturnsNestedRespReplies() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "city", "Hyderabad"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"GET", "city"})
+        );
+
+        assertEquals(
+            "*2\r\n+OK\r\n$9\r\nHyderabad\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals("Hyderabad", store.get("city"));
+    }
+
+    @Test
+    void discardDropsQueuedCommands() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "discarded", "yes"})
+        );
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"DISCARD"})
+        );
+
+        assertEquals(null, store.get("discarded"));
+
+        assertEquals(
+            "-ERR EXEC without MULTI\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+    }
+
+    @Test
+    void execOutsideMultiReturnsError() {
+        assertEquals(
+            "-ERR EXEC without MULTI\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+    }
+
+    @Test
+    void discardOutsideMultiReturnsError() {
+        assertEquals(
+            "-ERR DISCARD without MULTI\r\n",
+            executor.execute(new String[]{"DISCARD"})
+        );
+    }
+
+    @Test
+    void nestedMultiMarksTransactionDirtyAndExecAborts() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "-ERR MULTI calls can not be nested\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "kept", "yes"})
+        );
+
+        assertEquals(
+            "-ERR EXECABORT Transaction discarded because of previous errors.\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals(null, store.get("kept"));
+    }
+
+    @Test
+    void runtimeCommandErrorIsReturnedAsAnExecArrayElementAndLaterCommandsRun() {
+
+        // Store a non-numeric value before starting the transaction.
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"SET", "not-an-integer", "abc"})
+        );
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"INCR", "not-an-integer"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "after-error", "yes"})
+        );
+
+        String result = executor.execute(new String[]{"EXEC"});
+
+        assertEquals(
+            "*2\r\n-ERR value is not an integer or out of range\r\n+OK\r\n",
+            result
+        );
+
+        // The second queued command must execute even after INCR fails.
+        assertEquals("yes", store.get("after-error"));
+    }
+
+    @Test
+    void transactionStateIsScopedToExecutorConnection() {
+        CommandExecutor secondConnection = new CommandExecutor(store);
+
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "private-queue", "value"})
+        );
+
+        assertEquals(
+            "$-1\r\n",
+            secondConnection.execute(new String[]{"GET", "private-queue"})
+        );
+
+        assertEquals(
+            "*1\r\n+OK\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals(
+            "$5\r\nvalue\r\n",
+            secondConnection.execute(new String[]{"GET", "private-queue"})
+        );
+    }
+
+
+    @Test
+    void queueTimeUnknownCommandMarksTransactionDirtyAndExecAborts() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "-ERR unknown command\r\n",
+            executor.execute(new String[]{"NOT_A_REDISX_COMMAND"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "must-not-run", "value"})
+        );
+
+        assertEquals(
+            "-ERR EXECABORT Transaction discarded because of previous errors.\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals(null, store.get("must-not-run"));
+    }
+
+    @Test
+    void queueTimeWrongArityMarksTransactionDirtyAndExecAborts() {
+        assertEquals(
+            "+OK\r\n",
+            executor.execute(new String[]{"MULTI"})
+        );
+
+        assertEquals(
+            "-ERR wrong number of arguments\r\n",
+            executor.execute(new String[]{"GET"})
+        );
+
+        assertEquals(
+            "+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "must-not-run-arity", "value"})
+        );
+
+        assertEquals(
+            "-ERR EXECABORT Transaction discarded because of previous errors.\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals(null, store.get("must-not-run-arity"));
+    }
+
+    @Test
+    void transactionControlErrorInsideMultiMarksTransactionDirty() {
+        assertEquals("+OK\r\n", executor.execute(new String[]{"MULTI"}));
+        assertEquals("-ERR WATCH inside MULTI is not allowed\r\n",
+            executor.execute(new String[]{"WATCH", "some-key"}));
+
+        assertEquals("+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "control-error-key", "value"}));
+
+        assertEquals(
+            "-ERR EXECABORT Transaction discarded because of previous errors.\r\n",
+            executor.execute(new String[]{"EXEC"})
+        );
+
+        assertEquals(null, store.get("control-error-key"));
+    }
+
+    @Test
+    void discardClearsDirtyStateAndAllowsNextTransaction() {
+        assertEquals("+OK\r\n", executor.execute(new String[]{"MULTI"}));
+        assertEquals("-ERR unknown command\r\n",
+            executor.execute(new String[]{"NOT_A_REDISX_COMMAND"}));
+
+        assertEquals("+OK\r\n", executor.execute(new String[]{"DISCARD"}));
+
+        assertEquals("+OK\r\n", executor.execute(new String[]{"MULTI"}));
+        assertEquals("+QUEUED\r\n",
+            executor.execute(new String[]{"SET", "after-discard", "yes"}));
+        assertEquals("*1\r\n+OK\r\n", executor.execute(new String[]{"EXEC"}));
+
+        assertEquals("yes", store.get("after-discard"));
+    }
+
+}
+

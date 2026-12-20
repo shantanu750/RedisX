@@ -8,15 +8,26 @@ import java.nio.charset.StandardCharsets;
 import com.shantanu.redis.command.CommandExecutor;
 import com.shantanu.redis.protocol.RespParser;
 import com.shantanu.redis.pubsub.PubSubBroker;
+import com.shantanu.redis.security.OracleUserService;
 
 public class ClientHandler implements Runnable {
     private final Socket clientSocket;
     private final RedisStore redisStore;
+    private final OracleUserService userService;
     private final RespParser respParser = new RespParser();
 
+    // Standalone compatibility: no Oracle authentication service.
     public ClientHandler(Socket socket, RedisStore store) {
+        this(socket, store, null);
+    }
+
+    public ClientHandler(
+            Socket socket,
+            RedisStore store,
+            OracleUserService userService) {
         this.clientSocket = socket;
         this.redisStore = store;
+        this.userService = userService;
     }
 
     @Override
@@ -30,7 +41,7 @@ public class ClientHandler implements Runnable {
             socket.setSoTimeout(120_000);
             pubSubClient = redisStore.pubSubBroker().newClient(socket.getOutputStream());
             CommandExecutor commandExecutor =
-                new CommandExecutor(redisStore, pubSubClient);
+                new CommandExecutor(redisStore, pubSubClient, userService);
             commandExecutor.recordConnection();
 
             while (!socket.isClosed()) {

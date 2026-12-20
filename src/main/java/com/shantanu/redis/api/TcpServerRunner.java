@@ -10,6 +10,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
@@ -19,6 +20,7 @@ import org.springframework.stereotype.Component;
 
 import com.shantanu.redis.ClientHandler;
 import com.shantanu.redis.RedisStore;
+import com.shantanu.redis.security.OracleUserService;
 
 @Component
 public class TcpServerRunner implements ApplicationRunner {
@@ -34,6 +36,7 @@ public class TcpServerRunner implements ApplicationRunner {
 
     private final RedisStore store;
     private final int tcpPort;
+    private final OracleUserService userService;
 
     private final AtomicBoolean running = new AtomicBoolean(true);
     private final AtomicBoolean started = new AtomicBoolean(false);
@@ -50,7 +53,25 @@ public class TcpServerRunner implements ApplicationRunner {
     @Autowired
     public TcpServerRunner(
         RedisStore store,
-        @Value("${redisx.tcp.port:6380}") int tcpPort
+        @Value("${redisx.tcp.port:6380}") int tcpPort,
+        ObjectProvider<OracleUserService> userServiceProvider
+    ) {
+        this(store, tcpPort, userServiceProvider.getIfAvailable());
+    }
+
+    // Retains compatibility with direct construction and non-Spring tests.
+    public TcpServerRunner(RedisStore store, int tcpPort) {
+        this(store, tcpPort, (OracleUserService) null);
+    }
+
+    public TcpServerRunner(RedisStore store) {
+        this(store, TCP_PORT);
+    }
+
+    private TcpServerRunner(
+        RedisStore store,
+        int tcpPort,
+        OracleUserService userService
     ) {
         if (tcpPort < 1 || tcpPort > 65535) {
             throw new IllegalArgumentException(
@@ -60,11 +81,7 @@ public class TcpServerRunner implements ApplicationRunner {
 
         this.store = store;
         this.tcpPort = tcpPort;
-    }
-
-    // Retains compatibility with direct construction.
-    public TcpServerRunner(RedisStore store) {
-        this(store, TCP_PORT);
+        this.userService = userService;
     }
 
     @Override
@@ -113,7 +130,7 @@ public class TcpServerRunner implements ApplicationRunner {
                 }
 
                 clients.submit(
-                    new ClientHandler(client, store)
+                    new ClientHandler(client, store, userService)
                 );
             }
 

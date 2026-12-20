@@ -6,6 +6,10 @@ import java.util.*;
 import com.shantanu.redis.RedisStore;
 import com.shantanu.redis.response.RedisResponse;
 import com.shantanu.redis.pubsub.PubSubBroker;
+import com.shantanu.redis.security.OracleUserService;
+import org.springframework.dao.DataAccessException;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.http.HttpStatus;
 
 /**
  * Executes the RedisX-supported RESP command subset.
@@ -14,18 +18,68 @@ public class CommandExecutor {
 
     private final RedisStore redisStore;
     private final PubSubBroker.Client pubSubClient;
+    private final OracleUserService userService;
+    private OracleUserService.TcpIdentity authenticatedUser;
     private final List<String[]> transactionQueue = new ArrayList<>();
     private boolean inTransaction;
+    private boolean transactionFailed;
     private final Map<String, Long> watchedKeyVersions = new LinkedHashMap<>();
     private Long watchedFlushVersion;
 
     public CommandExecutor(RedisStore redisStore) {
-        this(redisStore, null);
+        this(redisStore, null, null);
     }
 
     public CommandExecutor(RedisStore redisStore, PubSubBroker.Client pubSubClient) {
-        this.redisStore = redisStore;
+        this(redisStore, pubSubClient, null);
+    }
+
+    public CommandExecutor(
+            RedisStore redisStore,
+            PubSubBroker.Client pubSubClient,
+            OracleUserService userService) {
+        this.redisStore = Objects.requireNonNull(redisStore, "redisStore");
         this.pubSubClient = pubSubClient;
+        this.userService = userService;
+    }
+
+    /**
+     * Authenticate this TCP connection against the Oracle-backed user store.
+     * Authentication state belongs to this CommandExecutor instance only.
+     */
+    private String authenticate(String[] p) {
+        if (p.length != 3) {
+            authenticatedUser = null;
+            return RedisResponse.error("wrong number of arguments");
+        }
+
+        // A failed re-authentication must never retain the previous identity.
+        authenticatedUser = null;
+
+        // Standalone mode does not use Oracle-backed TCP authentication.
+        if (userService == null) {
+            return RedisResponse.error("AUTH is not supported in standalone mode");
+        }
+
+        try {
+            authenticatedUser = userService.authenticateTcp(p[1], p[2]);
+            return RedisResponse.simpleString("OK");
+        } catch (ResponseStatusException e) {
+            if (e.getStatusCode() == HttpStatus.UNAUTHORIZED) {
+                return RedisResponse.error("invalid username or password");
+            }
+            return RedisResponse.error("authentication failed");
+        } catch (DataAccessException e) {
+            // Do not disguise database outages as bad credentials.
+            return RedisResponse.error("authentication service unavailable");
+        }
+    }
+
+    /** Standalone mode has no Oracle identity and retains its existing access. */
+    private boolean isAdmin() {
+        return userService == null
+            || (authenticatedUser != null
+                && "ADMIN".equalsIgnoreCase(authenticatedUser.role()));
     }
 
     public void recordConnection() {
@@ -41,6 +95,24 @@ public class CommandExecutor {
         redisStore.recordCommand();
 
         String c = p[0].toUpperCase(Locale.ROOT);
+
+        // AUTH is the only command accepted before authentication in Oracle mode.
+        if (userService != null && !"AUTH".equals(c) && authenticatedUser == null) {
+            return RedisResponse.error("NOAUTH Authentication required.");
+        }
+
+        if ("AUTH".equals(c)) {
+            if (inTransaction) {
+                return RedisResponse.error("AUTH is not allowed inside MULTI");
+            }
+            return authenticate(p);
+        }
+
+        // Reject unauthorized destructive commands at queue time and poison MULTI.
+        if (inTransaction && "FLUSHDB".equals(c) && !isAdmin()) {
+            transactionFailed = true;
+            return RedisResponse.error("NOPERM Administrator permission required.");
+        }
 
         // Transaction-control commands are handled by this connection's executor.
         switch (c) {
@@ -80,6 +152,7 @@ public class CommandExecutor {
                     return RedisResponse.error("MULTI calls can not be nested");
                 }
                 inTransaction = true;
+                transactionFailed = false;
                 transactionQueue.clear();
                 return RedisResponse.simpleString("OK");
 
@@ -92,6 +165,7 @@ public class CommandExecutor {
                 }
                 transactionQueue.clear();
                 inTransaction = false;
+                transactionFailed = false;
                 clearWatchState();
                 return RedisResponse.simpleString("OK");
 
@@ -101,6 +175,15 @@ public class CommandExecutor {
                 }
                 if (!inTransaction) {
                     return RedisResponse.error("EXEC without MULTI");
+                }
+                if (transactionFailed) {
+                    transactionQueue.clear();
+                    inTransaction = false;
+                    transactionFailed = false;
+                    clearWatchState();
+                    return RedisResponse.error(
+                        "EXECABORT Transaction discarded because of previous errors."
+                    );
                 }
                 return executeTransaction();
             default:
@@ -119,6 +202,7 @@ public class CommandExecutor {
         List<String[]> queued = new ArrayList<>(transactionQueue);
         transactionQueue.clear();
         inTransaction = false;
+        transactionFailed = false;
 
         RedisStore.WatchState watchState = watchedFlushVersion == null
             ? null
@@ -314,6 +398,9 @@ public class CommandExecutor {
 
                 case "FLUSHDB" -> {
                     require(p, 1);
+                    if (!isAdmin()) {
+                        yield RedisResponse.error("NOPERM Administrator permission required.");
+                    }
 
                     redisStore.clear();
 
