@@ -20,3 +20,12 @@ frontend/dist/
 .settings/
 .env~
 *~
+
+# Local backups and editor leftovers
+backups/
+target.backup_*/
+*.bak
+*.backup_*
+*-backup
+*.pre-*
+*.before-*
